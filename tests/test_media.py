@@ -1,4 +1,5 @@
 import io
+import zipfile
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
@@ -37,6 +38,14 @@ def make_png_bytes(size: tuple[int, int] = (64, 64)) -> bytes:
     return buf.getvalue()
 
 
+def make_zip_bytes(entries: dict[str, bytes]) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as archive:
+        for name, content in entries.items():
+            archive.writestr(name, content)
+    return buf.getvalue()
+
+
 def test_detect_file_type_preserves_stream_position():
     buf = io.BytesIO(b"prefix" + make_png_bytes())
     buf.seek(6)
@@ -50,6 +59,42 @@ def test_detect_file_type_preserves_stream_position():
 def test_detect_file_type_unknown_binary_returns_empty_ext():
     file_type = detect_file_type(io.BytesIO(b"\x00\x01\x02\x03"))
     assert file_type == ("application/octet-stream", "")
+
+
+@pytest.mark.parametrize(
+    ("entries", "expected"),
+    [
+        (
+            {
+                "[Content_Types].xml": b"<Types/>",
+                "word/document.xml": b"<document/>",
+            },
+            (
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                "docx",
+            ),
+        ),
+        (
+            {
+                "[Content_Types].xml": b"<Types/>",
+                "xl/workbook.xml": b"<workbook/>",
+            },
+            (
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                "xlsx",
+            ),
+        ),
+        (
+            {"mimetype": b"application/vnd.oasis.opendocument.text"},
+            ("application/vnd.oasis.opendocument.text", "odt"),
+        ),
+    ],
+)
+def test_detect_file_type_identifies_zip_office_documents(entries, expected):
+    buf = io.BytesIO(make_zip_bytes(entries))
+    file_type = detect_file_type(buf)
+    assert file_type == expected
+    assert buf.tell() == 0
 
 
 def test_detect_file_type_rejects_empty_stream():
@@ -109,6 +154,35 @@ async def test_upload_media_keeps_non_image_file_as_is(media_service):
     assert media.original_filename == "doc.pdf"
 
 
+@pytest.mark.parametrize(
+    ("payload", "filename", "expected_ext", "expected_mime"),
+    [
+        (
+            make_zip_bytes(
+                {
+                    "[Content_Types].xml": b"<Types/>",
+                    "word/document.xml": b"<document/>",
+                }
+            ),
+            "contract.docx",
+            ".docx",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        ),
+        (b"col1,col2\n1,2\n", "report.csv", ".csv", "text/csv"),
+        (b"Plain text note\n", "notes.txt", ".txt", "text/plain"),
+    ],
+)
+async def test_upload_media_accepts_safe_documents(
+    media_service, payload, filename, expected_ext, expected_mime
+):
+    media = await media_service.upload_media(io.BytesIO(payload), original_filename=filename)
+
+    assert media.key.endswith(expected_ext)
+    assert media.mime_type == expected_mime
+    assert media.size_bytes == len(payload)
+    assert media.original_filename == filename
+
+
 async def test_upload_media_rejects_empty_stream(media_service):
     with pytest.raises(EmptyMediaError):
         await media_service.upload_media(io.BytesIO(b""))
@@ -133,12 +207,24 @@ async def test_upload_media_rejects_oversized_file(media_service, monkeypatch):
     [
         b"<html><body><script>alert(1)</script></body></html>",
         b'<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>',
+        b"#!/bin/sh\necho hi\n",
+        b"<?xml version='1.0'?><root/>",
+        make_zip_bytes({"readme.txt": b"plain zip archive"}),
         b"\x00\x01\x02\x03\x04\x05",
     ],
 )
 async def test_upload_media_rejects_disallowed_mime_type(media_service, payload):
     with pytest.raises(UnsupportedMediaTypeError):
         await media_service.upload_media(io.BytesIO(payload))
+
+    media_service.s3.upload_fileobj.assert_not_called()
+    media_service.db.add.assert_not_called()
+
+
+@pytest.mark.parametrize("filename", ["page.html", "vector.svg", "script.sh", "app.exe"])
+async def test_upload_media_rejects_dangerous_filename_extension(media_service, filename):
+    with pytest.raises(UnsupportedMediaTypeError):
+        await media_service.upload_media(io.BytesIO(b"hello world"), original_filename=filename)
 
     media_service.s3.upload_fileobj.assert_not_called()
     media_service.db.add.assert_not_called()
@@ -221,10 +307,39 @@ async def test_delete_media_rolls_back_on_s3_error(media_service):
     media_service.db.commit.assert_not_awaited()
 
 
+async def test_list_media_returns_records_from_repository(media_service):
+    records = [
+        Media(
+            id=uuid4(),
+            bucket="media-bucket",
+            key="first.webp",
+            mime_type="image/webp",
+            size_bytes=100,
+            created_at=datetime.now(UTC),
+        ),
+        Media(
+            id=uuid4(),
+            bucket="media-bucket",
+            key="second.pdf",
+            mime_type="application/pdf",
+            size_bytes=200,
+            created_at=datetime.now(UTC),
+        ),
+    ]
+    result = Mock(spec=Result)
+    result.scalars.return_value.all.return_value = records
+    media_service.db.execute.return_value = result
+
+    items = await media_service.list_media()
+
+    assert items == records
+    media_service.db.execute.assert_awaited_once()
+
+
 @pytest.fixture
 def api_media_service():
     service = AsyncMock(spec=MediaService)
-    service.upload_media.return_value = MediaRead(
+    sample = MediaRead(
         id=uuid4(),
         bucket="media-bucket",
         key="photo.webp",
@@ -233,6 +348,8 @@ def api_media_service():
         original_filename="photo.png",
         created_at=datetime.now(UTC),
     )
+    service.list_media.return_value = [sample]
+    service.upload_media.return_value = sample
     return service
 
 
@@ -272,6 +389,19 @@ async def media_client(api_media_service, api_auth_service, monkeypatch):
         yield client
 
 
+async def test_api_list_media_requires_authentication(
+    media_client, api_media_service, api_auth_service
+):
+    api_auth_service.verify_session.side_effect = AuthenticationRequiredError()
+    media_client.cookies.clear()
+
+    response = await media_client.get("/api/v1/media")
+
+    assert response.status_code == 401
+    assert response.json() == {"detail": "Authentication required"}
+    api_media_service.list_media.assert_not_awaited()
+
+
 async def test_api_upload_media_requires_authentication(
     media_client, api_media_service, api_auth_service
 ):
@@ -299,6 +429,17 @@ async def test_api_delete_media_requires_authentication(
     assert response.status_code == 401
     assert response.json() == {"detail": "Authentication required"}
     api_media_service.delete_media.assert_not_awaited()
+
+
+async def test_api_list_media_returns_200(media_client, api_media_service):
+    response = await media_client.get("/api/v1/media")
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert len(payload) == 1
+    assert payload[0]["bucket"] == "media-bucket"
+    assert payload[0]["key"] == "photo.webp"
+    api_media_service.list_media.assert_awaited_once()
 
 
 async def test_api_upload_media_returns_201(media_client, api_media_service):

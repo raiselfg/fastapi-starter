@@ -18,6 +18,11 @@ class MediaRepository:
         result = await self.db.execute(stmt)
         return result.scalar_one_or_none()
 
+    async def list_all(self) -> list[Media]:
+        stmt = select(Media).order_by(Media.created_at.desc(), Media.id.desc())
+        result = await self.db.execute(stmt)
+        return list(result.scalars().all())
+
     def add(self, media: Media) -> None:
         self.db.add(media)
 

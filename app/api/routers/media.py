@@ -19,6 +19,11 @@ router = APIRouter(
 )
 
 
+@router.get("", response_model=list[MediaRead])
+async def list_media(media: MediaServiceDep):
+    return await media.list_media()
+
+
 @router.post("", status_code=201, response_model=MediaRead)
 async def upload_media(file: UploadFile, media: MediaServiceDep):
     try:

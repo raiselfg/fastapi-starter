@@ -1,4 +1,6 @@
 import io
+import zipfile
+from pathlib import Path
 from typing import BinaryIO, NamedTuple
 
 import magic
@@ -7,13 +9,104 @@ from PIL import Image, ImageOps
 # Protect worker memory against decompression bombs while allowing standard high-res photos.
 Image.MAX_IMAGE_PIXELS = 25_000_000
 
+ZIP_CONTAINER_MIMES = frozenset(
+    {
+        "application/zip",
+        "application/x-zip-compressed",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "application/vnd.oasis.opendocument.text",
+        "application/vnd.oasis.opendocument.spreadsheet",
+        "application/vnd.oasis.opendocument.presentation",
+        "application/epub+zip",
+    }
+)
+
+MIME_EXTENSIONS = {
+    "application/pdf": "pdf",
+    "application/msword": "doc",
+    "application/vnd.ms-excel": "xls",
+    "application/vnd.ms-powerpoint": "ppt",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document": "docx",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": "xlsx",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation": "pptx",
+    "application/vnd.oasis.opendocument.text": "odt",
+    "application/vnd.oasis.opendocument.spreadsheet": "ods",
+    "application/vnd.oasis.opendocument.presentation": "odp",
+    "application/rtf": "rtf",
+    "text/rtf": "rtf",
+    "text/plain": "txt",
+    "text/csv": "csv",
+    "application/csv": "csv",
+    "text/tab-separated-values": "tsv",
+    "text/markdown": "md",
+    "application/epub+zip": "epub",
+}
+
+TEXT_EXTENSION_TYPES = {
+    ".csv": ("text/csv", "csv"),
+    ".tsv": ("text/tab-separated-values", "tsv"),
+    ".md": ("text/markdown", "md"),
+    ".markdown": ("text/markdown", "md"),
+}
+
+PACKAGE_MIMETYPES = {
+    "application/vnd.oasis.opendocument.text": "odt",
+    "application/vnd.oasis.opendocument.spreadsheet": "ods",
+    "application/vnd.oasis.opendocument.presentation": "odp",
+    "application/epub+zip": "epub",
+}
+
+OOXML_ENTRYPOINTS = {
+    "word/document.xml": (
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "docx",
+    ),
+    "xl/workbook.xml": (
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "xlsx",
+    ),
+    "ppt/presentation.xml": (
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "pptx",
+    ),
+}
+
 
 class FileType(NamedTuple):
     mime_type: str
     ext: str
 
 
-def detect_file_type(source: BinaryIO) -> FileType:
+def _detect_zip_document(source: BinaryIO) -> FileType | None:
+    pos = source.tell()
+    try:
+        source.seek(0)
+        with zipfile.ZipFile(source) as archive:
+            names = set(archive.namelist())
+            if "mimetype" in names:
+                with archive.open("mimetype") as mime_entry:
+                    declared = mime_entry.read(256).decode("ascii", errors="ignore").strip()
+                ext = PACKAGE_MIMETYPES.get(declared)
+                if ext is not None:
+                    return FileType(mime_type=declared, ext=ext)
+
+            if "[Content_Types].xml" in names:
+                for entrypoint, file_type in OOXML_ENTRYPOINTS.items():
+                    if entrypoint in names:
+                        return FileType(*file_type)
+    except (zipfile.BadZipFile, OSError):
+        return None
+    finally:
+        source.seek(pos)
+    return None
+
+
+def detect_file_type(
+    source: BinaryIO,
+    original_filename: str | None = None,
+) -> FileType:
     pos = source.tell()
     try:
         header = source.read(8192)
@@ -26,6 +119,23 @@ def detect_file_type(source: BinaryIO) -> FileType:
     mime_type = magic.from_buffer(header, mime=True)
     raw_ext = magic.Magic(extension=True).from_buffer(header)  # type: ignore[call-arg]
     ext = "" if raw_ext == "???" else raw_ext.split("/")[0]
+
+    if mime_type in ZIP_CONTAINER_MIMES:
+        zip_type = _detect_zip_document(source)
+        if zip_type is not None:
+            return zip_type
+        # Reject plain ZIP archives that do not match an allowed OOXML/ODF/EPUB package.
+        return FileType(mime_type="application/zip", ext="zip")
+
+    if mime_type == "text/plain" and original_filename:
+        suffix = Path(original_filename).suffix.lower()
+        if suffix in TEXT_EXTENSION_TYPES:
+            mapped_mime, mapped_ext = TEXT_EXTENSION_TYPES[suffix]
+            return FileType(mime_type=mapped_mime, ext=mapped_ext)
+
+    if not ext:
+        ext = MIME_EXTENSIONS.get(mime_type, "")
+
     return FileType(mime_type=mime_type, ext=ext)
 
 

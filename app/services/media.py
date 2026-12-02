@@ -1,5 +1,6 @@
 import io
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import BinaryIO
 from uuid import UUID, uuid4
 
@@ -13,7 +14,71 @@ from app.models.media import Media
 from app.repository.media import MediaRepository
 
 IMAGE_MIMES = {"image/jpeg", "image/png", "image/webp", "image/avif"}
-ALLOWED_MIMES = IMAGE_MIMES | {"application/pdf"}
+DOCUMENT_MIMES = {
+    "application/pdf",
+    "application/msword",
+    "application/vnd.ms-excel",
+    "application/vnd.ms-powerpoint",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    "application/vnd.oasis.opendocument.text",
+    "application/vnd.oasis.opendocument.spreadsheet",
+    "application/vnd.oasis.opendocument.presentation",
+    "application/rtf",
+    "text/rtf",
+    "text/plain",
+    "text/csv",
+    "application/csv",
+    "text/tab-separated-values",
+    "text/markdown",
+    "application/epub+zip",
+}
+ALLOWED_MIMES = IMAGE_MIMES | DOCUMENT_MIMES
+DANGEROUS_EXTENSIONS = frozenset(
+    {
+        ".html",
+        ".htm",
+        ".xhtml",
+        ".xht",
+        ".shtml",
+        ".mht",
+        ".mhtml",
+        ".xml",
+        ".svg",
+        ".svgz",
+        ".js",
+        ".mjs",
+        ".cjs",
+        ".jsx",
+        ".ts",
+        ".tsx",
+        ".sh",
+        ".bash",
+        ".zsh",
+        ".bat",
+        ".cmd",
+        ".ps1",
+        ".vbs",
+        ".vbe",
+        ".hta",
+        ".exe",
+        ".msi",
+        ".com",
+        ".scr",
+        ".pif",
+        ".dll",
+        ".php",
+        ".phtml",
+        ".asp",
+        ".aspx",
+        ".jsp",
+        ".py",
+        ".rb",
+        ".pl",
+        ".lnk",
+    }
+)
 MAX_MEDIA_SIZE_BYTES = 10 * 1024 * 1024
 MEDIA_CACHE_CONTROL = "public, max-age=31536000, immutable"
 
@@ -52,6 +117,9 @@ class MediaService:
         self.s3 = s3
         self.settings = settings
 
+    async def list_media(self) -> list[Media]:
+        return await self.media.list_all()
+
     async def upload_media(
         self,
         source: BinaryIO,
@@ -64,8 +132,11 @@ class MediaService:
         if input_size > MAX_MEDIA_SIZE_BYTES:
             raise MediaTooLargeError("Uploaded file is too large")
 
+        if original_filename and Path(original_filename).suffix.lower() in DANGEROUS_EXTENSIONS:
+            raise UnsupportedMediaTypeError("Dangerous file extension is not allowed")
+
         try:
-            mime_type, ext = await run_in_threadpool(detect_file_type, source)
+            mime_type, ext = await run_in_threadpool(detect_file_type, source, original_filename)
         except ValueError as exc:
             raise EmptyMediaError("Uploaded file is empty") from exc
 
