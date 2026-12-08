@@ -15,6 +15,7 @@ def make_settings(**overrides) -> Settings:
         s3_bucket="test-bucket",
         s3_endpoint_url="http://127.0.0.1:9000",
         allowed_origins=["https://app.example.com"],
+        allowed_hosts=["api.example.com", "localhost", "127.0.0.1"],
         allow_insecure_cookies=False,
         session_ttl_seconds=2592000,
         is_registration_disabled=False,

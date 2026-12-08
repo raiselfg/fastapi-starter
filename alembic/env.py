@@ -1,5 +1,7 @@
 import asyncio
 
+from sqlalchemy import text
+
 from alembic import context
 from app import models  # noqa: F401 -- register all mapped tables
 from app.core.config import get_database_url
@@ -21,14 +23,28 @@ def offline():
         context.run_migrations()
 
 
+MIGRATION_LOCK_ID = 7421903118542019
+
+
 def migrate(connection):
-    context.configure(connection=connection, target_metadata=target_metadata, compare_type=True)
-    with context.begin_transaction():
-        context.run_migrations()
+    locked = connection.dialect.name == "postgresql"
+    if locked:
+        stmt = text(f"SELECT pg_advisory_lock({MIGRATION_LOCK_ID})")
+        connection.execute(stmt)
+        connection.commit()
+    try:
+        context.configure(connection=connection, target_metadata=target_metadata, compare_type=True)
+        with context.begin_transaction():
+            context.run_migrations()
+    finally:
+        if locked:
+            stmt = text(f"SELECT pg_advisory_unlock({MIGRATION_LOCK_ID})")
+            connection.execute(stmt)
+            connection.commit()
 
 
 async def online():
-    engine, _ = create_database()
+    engine, _ = create_database(command_timeout=None)
     try:
         async with engine.connect() as connection:
             await connection.run_sync(migrate)

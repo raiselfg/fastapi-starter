@@ -1,3 +1,4 @@
+import asyncio
 import socket
 from unittest.mock import AsyncMock, Mock
 
@@ -6,6 +7,7 @@ import pytest
 from fastapi import FastAPI
 from sqlalchemy.exc import SQLAlchemyError
 
+import app.api.routers.health as health_module
 import app.core.config as config_module
 from app.api.routers.health import router
 from app.db.session import create_database
@@ -75,3 +77,26 @@ async def test_readiness_requires_only_database():
         response = await client.get("/ready")
     assert response.status_code == 200
     assert response.json() == {"status": "ready"}
+
+
+async def test_readiness_returns_503_on_slow_database(monkeypatch):
+    app = FastAPI()
+    app.include_router(router)
+    original_timeout = asyncio.timeout
+    monkeypatch.setattr(health_module.asyncio, "timeout", lambda _: original_timeout(0.01))
+
+    async def slow_enter(*args):
+        await asyncio.sleep(0.2)
+        return AsyncMock()
+
+    app.state.engine = Mock()
+    app.state.engine.connect.return_value.__aenter__ = slow_enter
+    app.state.engine.connect.return_value.__aexit__ = AsyncMock(return_value=False)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        response = await client.get("/ready")
+
+    assert response.status_code == 503
+    assert response.json() == {"status": "not_ready"}

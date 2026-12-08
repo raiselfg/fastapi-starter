@@ -2,7 +2,7 @@ from typing import Annotated
 
 from pydantic import BaseModel, ConfigDict, Field
 
-PasswordField = Annotated[str, Field(min_length=6, max_length=128)]
+PasswordField = Annotated[str, Field(min_length=8, max_length=128)]
 
 
 class Credentials(BaseModel):

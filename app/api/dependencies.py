@@ -9,10 +9,18 @@ from app.core import config
 from app.db.session import get_db
 from app.services.auth import AuthenticationRequiredError, AuthService, CurrentSession
 from app.services.media import MediaService
+from app.services.session_cache import SessionCache
 
 
-def get_auth_service(session: Annotated[AsyncSession, Depends(get_db)]) -> AuthService:
-    return AuthService(session, config.get_settings())
+def get_session_cache(request: Request) -> SessionCache | None:
+    return getattr(request.app.state, "session_cache", None)
+
+
+def get_auth_service(
+    session: Annotated[AsyncSession, Depends(get_db)],
+    session_cache: Annotated[SessionCache | None, Depends(get_session_cache)],
+) -> AuthService:
+    return AuthService(session, config.get_settings(), session_cache=session_cache)
 
 
 AuthServiceDep = Annotated[AuthService, Depends(get_auth_service)]
@@ -46,11 +54,10 @@ async def get_current_session(
         current_session = await auth.verify_session(token)
     except AuthenticationRequiredError:
         raise HTTPException(status_code=401, detail="Authentication required") from None
-    # Sliding expiration: endpoints that touch the session prolong its cookie.
-    now = datetime.now(UTC)
-    remaining = max(0, int((current_session.session_expires_at - now).total_seconds()))
-    # token None value validating in auth.verify_session(token)
-    set_session_cookie(response, token, max_age=remaining)  # pyright: ignore[reportArgumentType]
+    if current_session.refreshed and token is not None:
+        now = datetime.now(UTC)
+        remaining = max(0, int((current_session.session_expires_at - now).total_seconds()))
+        set_session_cookie(response, token, max_age=remaining)
     return current_session
 
 

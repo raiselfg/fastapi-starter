@@ -24,6 +24,10 @@ ZIP_CONTAINER_MIMES = frozenset(
 )
 
 MIME_EXTENSIONS = {
+    "image/jpeg": "jpg",
+    "image/png": "png",
+    "image/webp": "webp",
+    "image/avif": "avif",
     "application/pdf": "pdf",
     "application/msword": "doc",
     "application/vnd.ms-excel": "xls",
@@ -79,12 +83,18 @@ class FileType(NamedTuple):
     ext: str
 
 
+MAX_ZIP_ENTRIES = 10_000
+
+
 def _detect_zip_document(source: BinaryIO) -> FileType | None:
     pos = source.tell()
     try:
         source.seek(0)
         with zipfile.ZipFile(source) as archive:
-            names = set(archive.namelist())
+            infolist = archive.infolist()
+            if len(infolist) > MAX_ZIP_ENTRIES:
+                return None
+            names = {info.filename for info in infolist}
             if "mimetype" in names:
                 with archive.open("mimetype") as mime_entry:
                     declared = mime_entry.read(256).decode("ascii", errors="ignore").strip()
@@ -117,8 +127,6 @@ def detect_file_type(
         raise ValueError("Empty stream")
 
     mime_type = magic.from_buffer(header, mime=True)
-    raw_ext = magic.Magic(extension=True).from_buffer(header)  # type: ignore[call-arg]
-    ext = "" if raw_ext == "???" else raw_ext.split("/")[0]
 
     if mime_type in ZIP_CONTAINER_MIMES:
         zip_type = _detect_zip_document(source)
@@ -133,9 +141,7 @@ def detect_file_type(
             mapped_mime, mapped_ext = TEXT_EXTENSION_TYPES[suffix]
             return FileType(mime_type=mapped_mime, ext=mapped_ext)
 
-    if not ext:
-        ext = MIME_EXTENSIONS.get(mime_type, "")
-
+    ext = MIME_EXTENSIONS.get(mime_type, "")
     return FileType(mime_type=mime_type, ext=ext)
 
 

@@ -44,7 +44,7 @@ def test_invalid_login(login):
         Credentials(login=login, password="long secure password")
 
 
-@pytest.mark.parametrize("password", ["x" * 5, "x" * 129])
+@pytest.mark.parametrize("password", ["x" * 7, "x" * 129])
 def test_password_length(password):
     with pytest.raises(ValidationError):
         Credentials(login="User", password=password)
@@ -109,6 +109,7 @@ def test_insecure_cookie_requires_explicit_setting():
     assert make_settings(allow_insecure_cookies=True).cookie_name == "session"
 
 
+@pytest.mark.parametrize("bad_value", ["", "   "])
 @pytest.mark.parametrize(
     "field",
     [
@@ -123,9 +124,9 @@ def test_insecure_cookie_requires_explicit_setting():
         "s3_endpoint_url",
     ],
 )
-def test_blank_required_setting_is_rejected(field):
+def test_blank_required_setting_is_rejected(field, bad_value):
     with pytest.raises(ValidationError, match="Must not be blank") as exc:
-        make_settings(**{field: ""})
+        make_settings(**{field: bad_value})
     assert exc.value.errors()[0]["loc"] == (field,)
 
 
@@ -133,6 +134,8 @@ def test_blank_required_setting_is_rejected(field):
     "values",
     [
         {"app_env": "production", "allowed_origins": []},
+        {"allowed_hosts": []},
+        {"app_env": "production", "allowed_hosts": ["*"]},
         {
             "app_env": "production",
             "allowed_origins": ["https://app.example.com"],
@@ -160,6 +163,7 @@ def test_database_url_built_from_postgres_environment(monkeypatch):
     monkeypatch.setenv("S3_BUCKET", "test-bucket")
     monkeypatch.setenv("S3_ENDPOINT_URL", "http://127.0.0.1:9000")
     monkeypatch.setenv("ALLOWED_ORIGINS", '["https://app.example.com"]')
+    monkeypatch.setenv("ALLOWED_HOSTS", '["api.example.com"]')
     monkeypatch.setenv("SESSION_TTL_SECONDS", "2592000")
     monkeypatch.setenv("ALLOW_INSECURE_COOKIES", "false")
 
@@ -177,7 +181,7 @@ def test_database_url_built_from_postgres_environment(monkeypatch):
         config_module.get_settings.cache_clear()
 
 
-@pytest.mark.parametrize("length", [6, 128])
+@pytest.mark.parametrize("length", [8, 128])
 def test_password_accepts_boundary_lengths(length):
     password = "x" * length
     assert Credentials(login="User", password=password).password == password
@@ -187,7 +191,7 @@ def test_password_accepts_boundary_lengths(length):
 
 
 @pytest.mark.parametrize("field", ["current_password", "new_password"])
-@pytest.mark.parametrize("bad_password", ["x" * 5, "x" * 129])
+@pytest.mark.parametrize("bad_password", ["x" * 7, "x" * 129])
 def test_password_change_validates_lengths(field, bad_password):
     payload = {"current_password": "long secure password", "new_password": "new secure password"}
     payload[field] = bad_password

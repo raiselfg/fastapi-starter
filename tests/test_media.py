@@ -7,6 +7,7 @@ from uuid import uuid4
 import httpx
 import pytest
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from PIL import Image
 from sqlalchemy.engine import Result
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -371,7 +372,9 @@ async def media_client(api_media_service, api_auth_service, monkeypatch):
     from app.main import app
 
     cors = next(item for item in app.user_middleware if item.cls is CORSMiddleware)
+    trusted_host = next(item for item in app.user_middleware if item.cls is TrustedHostMiddleware)
     monkeypatch.setitem(cors.kwargs, "allow_origins", settings.allowed_origins)
+    monkeypatch.setitem(trusted_host.kwargs, "allowed_hosts", settings.allowed_hosts)
     monkeypatch.setattr(app, "middleware_stack", None)
     monkeypatch.setattr(
         app,

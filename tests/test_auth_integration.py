@@ -5,11 +5,12 @@ import json
 import os
 import subprocess
 import sys
+from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
 import httpx
 import pytest
-from sqlalchemy import delete, make_url, select
+from sqlalchemy import delete, make_url, select, update
 
 import app.core.config as config_module
 import app.services.auth as auth_module
@@ -61,6 +62,7 @@ def migrate_database(settings):
         "S3_BUCKET": settings.s3_bucket,
         "S3_ENDPOINT_URL": settings.s3_endpoint_url,
         "ALLOWED_ORIGINS": json.dumps(settings.allowed_origins),
+        "ALLOWED_HOSTS": json.dumps(settings.allowed_hosts),
         "ALLOW_INSECURE_COOKIES": "false",
         "SESSION_TTL_SECONDS": str(settings.session_ttl_seconds),
     }
@@ -85,7 +87,7 @@ async def register(database, settings):
 
     async def create(login):
         async with database.session_factory() as db:
-            user = await AuthService(db, settings).register(login, "secret")
+            user = await AuthService(db, settings).register(login, "secret12")
             ids.append(user.id)
             return user
 
@@ -107,7 +109,7 @@ async def test_full_http_flow_with_postgresql(settings, database, monkeypatch):
     monkeypatch.setattr(config_module, "get_settings", lambda: settings)
     from app.main import app
 
-    body = {"login": "test_" + uuid4().hex[:20], "password": "secret"}
+    body = {"login": "test_" + uuid4().hex[:20], "password": "secret12"}
     user_id = None
     try:
         async with app.router.lifespan_context(app):
@@ -148,11 +150,11 @@ async def test_case_sensitive_registration_and_login(database, settings, account
     async with database.session_factory() as db:
         service = AuthService(db, settings)
         for user in (account, upper):
-            _, token = await service.login(user.login, "secret")
+            _, token = await service.login(user.login, "secret12")
             assert (await service.verify_session(token)).user.id == user.id
         with pytest.raises(LoginAlreadyExistsError):
-            await service.register(account.login, "secret")
-        for login, password in [(account.login, "incorrect"), ("Missing", "secret")]:
+            await service.register(account.login, "secret12")
+        for login, password in [(account.login, "incorrect"), ("Missing", "secret12")]:
             with pytest.raises(InvalidCredentialsError):
                 await service.login(login, password)
 
@@ -178,7 +180,14 @@ async def test_logout_cannot_be_undone_by_inflight_session_refresh(
     database, settings, account, phase
 ):
     async with database.session_factory() as db:
-        _, token = await AuthService(db, settings).login(account.login, "secret")
+        _, token = await AuthService(db, settings).login(account.login, "secret12")
+        stmt = (
+            update(Session)
+            .where(Session.token_hash == token_hash(token))
+            .values(expires_at=datetime.now(UTC) + timedelta(days=5))
+        )
+        await db.execute(stmt)
+        await db.commit()
     async with database.session_factory() as fill_db, database.session_factory() as logout_db:
         fill = AuthService(fill_db, settings)
         logout = AuthService(logout_db, settings)
@@ -244,9 +253,9 @@ async def test_logout_all_and_change_password_isolate_users(database, settings, 
     other = await register("other_" + uuid4().hex[:20])
     async with database.session_factory() as db:
         service = AuthService(db, settings)
-        _, first_token = await service.login(account.login, "secret")
-        _, second_token = await service.login(account.login, "secret")
-        _, other_token = await service.login(other.login, "secret")
+        _, first_token = await service.login(account.login, "secret12")
+        _, second_token = await service.login(account.login, "secret12")
+        _, other_token = await service.login(other.login, "secret12")
 
         await service.logout_all(first_token)
 
@@ -255,16 +264,16 @@ async def test_logout_all_and_change_password_isolate_users(database, settings, 
                 await service.verify_session(token)
         assert (await service.verify_session(other_token)).user.id == other.id
 
-        _, active_token = await service.login(account.login, "secret")
+        _, active_token = await service.login(account.login, "secret12")
         with pytest.raises(InvalidCurrentPasswordError):
             await service.change_password(active_token, "wrong-secret", "new-secret")
         assert (await service.verify_session(active_token)).user.id == account.id
 
-        await service.change_password(active_token, "secret", "new-secret")
+        await service.change_password(active_token, "secret12", "new-secret")
         with pytest.raises(AuthenticationRequiredError):
             await service.verify_session(active_token)
         with pytest.raises(InvalidCredentialsError):
-            await service.login(account.login, "secret")
+            await service.login(account.login, "secret12")
         _, new_token_value = await service.login(account.login, "new-secret")
         assert (await service.verify_session(new_token_value)).user.id == account.id
         assert (await service.verify_session(other_token)).user.id == other.id

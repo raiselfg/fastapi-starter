@@ -45,3 +45,8 @@ class SessionRepository:
     async def delete_by_user_id(self, user_id: UUID) -> None:
         stmt = delete(Session).where(Session.user_id == user_id)
         await self.db.execute(stmt)
+
+    async def delete_expired(self, now: datetime) -> int:
+        stmt = delete(Session).where(Session.expires_at <= now)
+        result = await self.db.execute(stmt)
+        return result.rowcount or 0
