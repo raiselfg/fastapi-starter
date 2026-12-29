@@ -11,13 +11,15 @@ from uuid import UUID, uuid4
 import httpx
 import pytest
 from sqlalchemy import delete, make_url, select, update
+from sqlalchemy.exc import IntegrityError
 
-import app.core.config as config_module
 import app.services.auth as auth_module
 from app.core.security import token_hash
 from app.db.session import create_database
+from app.models.media import Media
 from app.models.session import Session
 from app.models.user import User
+from app.repository.media import MediaRepository
 from app.services.auth import (
     AuthenticationRequiredError,
     AuthService,
@@ -56,9 +58,9 @@ def migrate_database(settings):
         "POSTGRES_USER": settings.postgres_user,
         "POSTGRES_PASSWORD": settings.postgres_password,
         "POSTGRES_DB": settings.postgres_db,
-        "RUSTFS_ACCESS_KEY": settings.rustfs_access_key,
-        "RUSTFS_SECRET_KEY": settings.rustfs_secret_key,
-        "RUSTFS_REGION": settings.rustfs_region,
+        "S3_ACCESS_KEY": settings.s3_access_key,
+        "S3_SECRET_KEY": settings.s3_secret_key,
+        "S3_REGION": settings.s3_region,
         "S3_BUCKET": settings.s3_bucket,
         "S3_ENDPOINT_URL": settings.s3_endpoint_url,
         "ALLOWED_ORIGINS": json.dumps(settings.allowed_origins),
@@ -70,14 +72,11 @@ def migrate_database(settings):
 
 
 @pytest.fixture
-async def database(settings, monkeypatch):
-    monkeypatch.setattr(config_module, "get_settings", lambda: settings)
-    config_module.get_database_url.cache_clear()
-    database = create_database()
+async def database(settings):
+    database = create_database(settings)
     try:
         yield database
     finally:
-        config_module.get_database_url.cache_clear()
         await database.engine.dispose()
 
 
@@ -106,10 +105,10 @@ async def account(register):
 
 
 async def test_full_http_flow_with_postgresql(settings, database, monkeypatch):
-    monkeypatch.setattr(config_module, "get_settings", lambda: settings)
     from app.main import app
 
-    body = {"login": "test_" + uuid4().hex[:20], "password": "secret12"}
+    monkeypatch.setattr("app.lifespan.get_settings", lambda: settings)
+    body = {"login": "Test_" + uuid4().hex[:20], "password": "secret12"}
     user_id = None
     try:
         async with app.router.lifespan_context(app):
@@ -119,6 +118,7 @@ async def test_full_http_flow_with_postgresql(settings, database, monkeypatch):
                 assert (await client.get("/ready")).status_code == 200
                 response = await client.post("/api/v1/auth/register", json=body)
                 assert response.status_code == 201
+                assert response.json()["login"] == body["login"]
                 user_id = response.json()["id"]
                 assert not client.cookies
                 assert (await client.get("/api/v1/auth/me")).status_code == 401
@@ -132,6 +132,8 @@ async def test_full_http_flow_with_postgresql(settings, database, monkeypatch):
                 assert response.content == b""
                 assert len(response.headers.get_list("set-cookie")) == 1
                 assert client.cookies.get("__Host-session") is None
+                # Repeating logout with no cookie stays idempotent 204.
+                assert (await client.post("/api/v1/auth/logout")).status_code == 204
                 response = await client.get(
                     "/api/v1/auth/me", headers={"Cookie": f"__Host-session={token}"}
                 )
@@ -183,7 +185,7 @@ async def test_logout_cannot_be_undone_by_inflight_session_refresh(
         _, token = await AuthService(db, settings).login(account.login, "secret12")
         stmt = (
             update(Session)
-            .where(Session.token_hash == token_hash(token))
+            .where(Session.token == token_hash(token))
             .values(expires_at=datetime.now(UTC) + timedelta(days=5))
         )
         await db.execute(stmt)
@@ -195,7 +197,7 @@ async def test_logout_cannot_be_undone_by_inflight_session_refresh(
             asyncio.Event(), asyncio.Event(), asyncio.Event()
         )
         if phase == "selected":
-            target, method = fill.sessions, "get_active"
+            target, method = fill.sessions, "get_active_with_user"
         elif phase == "updated":
             target, method = fill.sessions, "refresh"
         else:
@@ -242,8 +244,9 @@ async def test_logout_cannot_be_undone_by_inflight_session_refresh(
                     task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
     async with database.session_factory() as db:
-        stmt = select(Session).where(Session.token_hash == token_hash(token))
-        session = await db.scalar(stmt)
+        stmt = select(Session).where(Session.token == token_hash(token))
+        result = await db.execute(stmt)
+        session = result.scalar_one_or_none()
         assert session is None
         with pytest.raises(AuthenticationRequiredError):
             await AuthService(db, settings).verify_session(token)
@@ -277,3 +280,86 @@ async def test_logout_all_and_change_password_isolate_users(database, settings, 
         _, new_token_value = await service.login(account.login, "new-secret")
         assert (await service.verify_session(new_token_value)).user.id == account.id
         assert (await service.verify_session(other_token)).user.id == other.id
+
+
+async def test_media_repository_and_check_constraints(database):
+    first_id = uuid4()
+    second_id = uuid4()
+    now = datetime.now(UTC)
+    created_ids: list[UUID] = []
+    try:
+        async with database.session_factory() as db:
+            repo = MediaRepository(db)
+            first = Media(
+                id=first_id,
+                bucket="test-bucket",
+                key=f"{first_id}.webp",
+                mime_type="image/webp",
+                size_bytes=1024,
+                width=800,
+                height=600,
+                created_at=now - timedelta(seconds=1),
+            )
+            second = Media(
+                id=second_id,
+                bucket="test-bucket",
+                key=f"{second_id}.pdf",
+                mime_type="application/pdf",
+                size_bytes=2048,
+                width=None,
+                height=None,
+                created_at=now,
+            )
+            repo.add(first)
+            repo.add(second)
+            await db.commit()
+            created_ids.extend([first_id, second_id])
+
+            items = await repo.list_all()
+            matching = [item.id for item in items if item.id in created_ids]
+            assert matching == [second_id, first_id]
+
+            deleted = await repo.delete_by_id(first_id)
+            assert deleted is not None and deleted.id == first_id
+            await db.commit()
+
+        async with database.session_factory() as db:
+            repo = MediaRepository(db)
+            assert await repo.by_id(first_id) is None
+
+        async with database.session_factory() as db:
+            repo = MediaRepository(db)
+            repo.add(
+                Media(
+                    id=uuid4(),
+                    bucket="test-bucket",
+                    key=f"bad-size-{uuid4()}.pdf",
+                    mime_type="application/pdf",
+                    size_bytes=0,
+                )
+            )
+            with pytest.raises(IntegrityError):
+                await db.commit()
+            await db.rollback()
+
+            for bad_width, bad_height in [(100, None), (None, 100), (0, 100), (100, -1)]:
+                repo.add(
+                    Media(
+                        id=uuid4(),
+                        bucket="test-bucket",
+                        key=f"bad-dims-{uuid4()}.webp",
+                        mime_type="image/webp",
+                        size_bytes=100,
+                        width=bad_width,
+                        height=bad_height,
+                    )
+                )
+                with pytest.raises(IntegrityError):
+                    await db.commit()
+                await db.rollback()
+    finally:
+        if created_ids:
+            async with database.session_factory() as db:
+                stmt = delete(Media).where(Media.id.in_(created_ids))
+                await db.execute(stmt)
+                await db.commit()

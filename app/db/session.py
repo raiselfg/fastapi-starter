@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 
-from app.core.config import get_database_url
+from app.core.config import Settings
 
 
 class Database(NamedTuple):
@@ -17,12 +17,15 @@ class Database(NamedTuple):
     session_factory: async_sessionmaker[AsyncSession]
 
 
-def create_database(*, command_timeout: float | None = 30) -> Database:
+def create_database(
+    settings: Settings,
+    command_timeout: float | None = 30,
+) -> Database:
     connect_args: dict[str, float] = {"timeout": 5}
     if command_timeout is not None:
         connect_args["command_timeout"] = command_timeout
     engine = create_async_engine(
-        get_database_url(),
+        settings.database_url,
         pool_pre_ping=True,
         pool_size=5,
         max_overflow=10,

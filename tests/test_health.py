@@ -8,7 +8,6 @@ from fastapi import FastAPI
 from sqlalchemy.exc import SQLAlchemyError
 
 import app.api.routers.health as health_module
-import app.core.config as config_module
 from app.api.routers.health import router
 from app.db.session import create_database
 from tests.fakes import make_settings
@@ -31,7 +30,7 @@ async def test_readiness_reports_database_connection_errors(error):
     assert response.json() == {"status": "not_ready"}
 
 
-async def test_readiness_reports_real_asyncpg_connection_refusal(monkeypatch):
+async def test_readiness_reports_real_asyncpg_connection_refusal():
     # Reserve a local port without listening: no connection can be accepted.
     with socket.socket() as unused_port:
         unused_port.bind(("127.0.0.1", 0))
@@ -46,9 +45,7 @@ async def test_readiness_reports_real_asyncpg_connection_refusal(monkeypatch):
             allow_insecure_cookies=True,
             session_ttl_seconds=60,
         )
-        monkeypatch.setattr(config_module, "get_settings", lambda: settings)
-        config_module.get_database_url.cache_clear()
-        database = create_database()
+        database = create_database(settings)
         app = FastAPI()
         app.include_router(router)
         app.state.engine = database.engine
@@ -60,7 +57,6 @@ async def test_readiness_reports_real_asyncpg_connection_refusal(monkeypatch):
             assert response.status_code == 503
             assert response.json() == {"status": "not_ready"}
         finally:
-            config_module.get_database_url.cache_clear()
             await database.engine.dispose()
 
 

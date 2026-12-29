@@ -1,11 +1,13 @@
+import json
 from http.cookies import SimpleCookie
 
 import pytest
 from fastapi import Response
 from pydantic import ValidationError
+from pydantic_settings import SettingsError
 
-import app.core.config as config_module
 from app.api.cookies import clear_session_cookie, set_session_cookie
+from app.core.config import Settings
 from app.core.security import (
     has_session_token_format,
     hash_password,
@@ -17,6 +19,47 @@ from app.core.security import (
 )
 from app.schemas.auth import Credentials, PasswordChange
 from tests.fakes import make_settings
+
+REQUIRED = {key.upper() for key, field in Settings.model_fields.items() if field.is_required()}
+
+
+@pytest.fixture
+def valid_env(monkeypatch):
+    settings = make_settings()
+    for key in REQUIRED:
+        value = getattr(settings, key.lower())
+        if isinstance(value, bool):
+            raw = str(value).lower()
+        elif isinstance(value, list):
+            raw = json.dumps(value)
+        else:
+            raw = str(value)
+        monkeypatch.setenv(key, raw)
+
+
+def test_all_settings_fields_are_required():
+    assert REQUIRED == {name.upper() for name in Settings.model_fields}
+
+
+def test_valid_environment(valid_env):
+    settings = Settings(_env_file=None)  # pyright: ignore[reportCallIssue]
+    assert settings.app_env == "development"
+
+
+@pytest.mark.parametrize("name", sorted(REQUIRED))
+@pytest.mark.parametrize("value", [None, "", "   "])
+def test_missing_or_blank_variable(valid_env, monkeypatch, name, value):
+    if value is None:
+        monkeypatch.delenv(name)
+    else:
+        monkeypatch.setenv(name, value)
+    if name in {"ALLOWED_HOSTS", "ALLOWED_ORIGINS"} and value is not None:
+        with pytest.raises(SettingsError, match=name.lower()):
+            Settings(_env_file=None)  # pyright: ignore[reportCallIssue]
+        return
+    with pytest.raises(ValidationError) as exc:
+        Settings(_env_file=None)  # pyright: ignore[reportCallIssue]
+    assert [error["loc"] for error in exc.value.errors()] == [(name.lower(),)]
 
 
 @pytest.mark.parametrize("login", ["User", "user", "ABC", "123", "a-b_c.d", "A" * 32])
@@ -81,15 +124,14 @@ def test_tokens():
         assert not has_session_token_format(invalid)
 
 
-def test_production_cookie_and_deletion(monkeypatch):
+def test_production_cookie_and_deletion():
     settings = make_settings(
         app_env="production",
         allowed_origins=["https://app.example.com"],
         allow_insecure_cookies=False,
     )
-    monkeypatch.setattr(config_module, "get_settings", lambda: settings)
     response = Response()
-    set_session_cookie(response, new_token())
+    set_session_cookie(response, new_token(), settings)
     cookie = SimpleCookie()
     cookie.load(response.headers["set-cookie"])
     item = cookie["__Host-session"]
@@ -99,7 +141,7 @@ def test_production_cookie_and_deletion(monkeypatch):
     assert not item["domain"]
     assert int(item["max-age"]) == 2592000
     response = Response()
-    clear_session_cookie(response)
+    clear_session_cookie(response, settings)
     cookie.load(response.headers["set-cookie"])
     assert cookie["__Host-session"]["max-age"] == "0"
 
@@ -109,30 +151,25 @@ def test_insecure_cookie_requires_explicit_setting():
     assert make_settings(allow_insecure_cookies=True).cookie_name == "session"
 
 
-@pytest.mark.parametrize("bad_value", ["", "   "])
 @pytest.mark.parametrize(
-    "field",
+    "bad_url",
     [
-        "postgres_host",
-        "postgres_user",
-        "postgres_password",
-        "postgres_db",
-        "rustfs_access_key",
-        "rustfs_secret_key",
-        "rustfs_region",
-        "s3_bucket",
-        "s3_endpoint_url",
+        "not-a-url",
+        "ftp://s3.example.com",
+        "http://s3.example.com?foo=bar",
+        "http://s3.example.com#frag",
     ],
 )
-def test_blank_required_setting_is_rejected(field, bad_value):
-    with pytest.raises(ValidationError, match="Must not be blank") as exc:
-        make_settings(**{field: bad_value})
-    assert exc.value.errors()[0]["loc"] == (field,)
+def test_invalid_s3_endpoint_url_rejected(bad_url):
+    with pytest.raises(ValidationError, match="S3_ENDPOINT_URL"):
+        make_settings(s3_endpoint_url=bad_url)
 
 
 @pytest.mark.parametrize(
     "values",
     [
+        {"postgres_port": 0},
+        {"postgres_port": 65536},
         {"app_env": "production", "allowed_origins": []},
         {"allowed_hosts": []},
         {"app_env": "production", "allowed_hosts": ["*"]},
@@ -149,36 +186,20 @@ def test_invalid_settings(values):
         make_settings(**values)
 
 
-def test_database_url_built_from_postgres_environment(monkeypatch):
-    monkeypatch.setenv("APP_ENV", "development")
-    monkeypatch.setenv("IS_REGISTRATION_DISABLED", "false")
-    monkeypatch.setenv("POSTGRES_HOST", "db")
-    monkeypatch.setenv("POSTGRES_PORT", "5434")
-    monkeypatch.setenv("POSTGRES_USER", "demo")
-    monkeypatch.setenv("POSTGRES_PASSWORD", "example@pass:/word")
-    monkeypatch.setenv("POSTGRES_DB", "postgres")
-    monkeypatch.setenv("RUSTFS_ACCESS_KEY", "test-access-key")
-    monkeypatch.setenv("RUSTFS_SECRET_KEY", "test-secret-key")
-    monkeypatch.setenv("RUSTFS_REGION", "eu-central-1")
-    monkeypatch.setenv("S3_BUCKET", "test-bucket")
-    monkeypatch.setenv("S3_ENDPOINT_URL", "http://127.0.0.1:9000")
-    monkeypatch.setenv("ALLOWED_ORIGINS", '["https://app.example.com"]')
-    monkeypatch.setenv("ALLOWED_HOSTS", '["api.example.com"]')
-    monkeypatch.setenv("SESSION_TTL_SECONDS", "2592000")
-    monkeypatch.setenv("ALLOW_INSECURE_COOKIES", "false")
-
-    config_module.get_settings.cache_clear()
-    config_module.get_database_url.cache_clear()
-    try:
-        url = config_module.get_database_url()
-        assert url.render_as_string(hide_password=False) == (
-            "postgresql+asyncpg://demo:example%40pass%3A%2Fword@db:5434/postgres"
-        )
-        assert "example@pass:/word" not in repr(url)
-        assert "example%40pass%3A%2Fword" not in repr(url)
-    finally:
-        config_module.get_database_url.cache_clear()
-        config_module.get_settings.cache_clear()
+def test_database_url_property_escapes_and_hides_password():
+    settings = make_settings(
+        postgres_host="db",
+        postgres_port=5434,
+        postgres_user="demo",
+        postgres_password="example@pass:/word",
+        postgres_db="postgres",
+    )
+    url = settings.database_url
+    assert url.render_as_string(hide_password=False) == (
+        "postgresql+asyncpg://demo:example%40pass%3A%2Fword@db:5434/postgres"
+    )
+    assert "example@pass:/word" not in repr(url)
+    assert "example%40pass%3A%2Fword" not in repr(url)
 
 
 @pytest.mark.parametrize("length", [8, 128])

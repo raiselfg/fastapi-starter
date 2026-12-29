@@ -7,6 +7,7 @@ from app.schemas.media import MediaRead
 from app.services.media import (
     EmptyMediaError,
     InvalidImageError,
+    MediaInUseError,
     MediaNotFoundError,
     MediaTooLargeError,
     UnsupportedMediaTypeError,
@@ -27,7 +28,7 @@ async def list_media(media: MediaServiceDep):
 @router.post("", status_code=201, response_model=MediaRead)
 async def upload_media(file: UploadFile, media: MediaServiceDep):
     try:
-        return await media.upload_media(file.file, original_filename=file.filename)
+        return await media.upload_media(file.file)
     except EmptyMediaError:
         raise HTTPException(status_code=400, detail="Uploaded file is empty") from None
     except InvalidImageError:
@@ -44,3 +45,5 @@ async def delete_media(media_id: UUID, media: MediaServiceDep):
         await media.delete_media(media_id)
     except MediaNotFoundError:
         raise HTTPException(status_code=404, detail="Media not found") from None
+    except MediaInUseError:
+        raise HTTPException(status_code=409, detail="Media is in use") from None

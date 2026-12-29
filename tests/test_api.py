@@ -5,14 +5,11 @@ from uuid import uuid4
 
 import httpx
 import pytest
-from fastapi import BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
-from pydantic import ValidationError
 
 import app.core.config as config_module
 from app.api.dependencies import get_auth_service
-from app.api.revalidation import schedule_revalidation
 from app.core.security import new_token
 from app.schemas.user import UserRead
 from app.services.auth import (
@@ -22,6 +19,7 @@ from app.services.auth import (
     InvalidCredentialsError,
     InvalidCurrentPasswordError,
     LoginAlreadyExistsError,
+    RegistrationDisabledError,
 )
 from tests.fakes import make_settings
 
@@ -46,9 +44,9 @@ def auth_service():
 
 @pytest.fixture
 def application(settings, auth_service, monkeypatch):
-    monkeypatch.setattr(config_module, "get_settings", lambda: settings)
     from app.main import app
 
+    monkeypatch.setattr(app.state, "settings", settings)
     cors = next(item for item in app.user_middleware if item.cls is CORSMiddleware)
     trusted_host = next(item for item in app.user_middleware if item.cls is TrustedHostMiddleware)
     monkeypatch.setitem(cors.kwargs, "allow_origins", settings.allowed_origins)
@@ -75,6 +73,13 @@ async def test_registration_does_not_automatically_login(client, auth_service):
     auth_service.login.assert_not_awaited()
 
 
+async def test_registration_disabled_returns_403(client, auth_service):
+    auth_service.register.side_effect = RegistrationDisabledError()
+    response = await client.post("/api/v1/auth/register", json=BODY, headers=HEADERS)
+    assert response.status_code == 403
+    assert response.json() == {"detail": "Registration is disabled"}
+
+
 async def test_login_sets_cookie(client, auth_service):
     response = await client.post("/api/v1/auth/login", json=BODY, headers=HEADERS)
     assert response.status_code == 200
@@ -83,11 +88,6 @@ async def test_login_sets_cookie(client, auth_service):
     assert response.headers["access-control-allow-credentials"] == "true"
     assert client.cookies.get("__Host-session") == auth_service.login.return_value[1]
     auth_service.login.assert_awaited_once_with("User", "secret12")
-
-
-async def test_registration_does_not_require_origin_or_csrf_header(client):
-    response = await client.post("/api/v1/auth/register", json=BODY)
-    assert response.status_code == 201
 
 
 async def test_invalid_body_uses_fastapi_validation(client, auth_service):
@@ -138,6 +138,15 @@ async def test_logout_clears_cookie_without_renewal(client, auth_service):
     auth_service.verify_session.assert_not_awaited()
 
 
+async def test_logout_is_idempotent_and_clears_cookie(client, auth_service):
+    response = await client.post("/api/v1/auth/logout", headers=HEADERS)
+    assert response.status_code == 204
+    assert response.content == b""
+    assert len(response.headers.get_list("set-cookie")) == 1
+    assert "Max-Age=0" in response.headers["set-cookie"]
+    auth_service.logout.assert_awaited_once_with(None)
+
+
 async def test_health_without_database(client):
     assert (await client.get("/health")).json() == {"status": "ok"}
 
@@ -171,13 +180,6 @@ async def test_json_with_charset_accepted(client):
         headers={**HEADERS, "Content-Type": "application/json; charset=utf-8"},
     )
     assert result.status_code == 201
-
-
-async def test_logout_requires_authentication(client, auth_service):
-    auth_service.logout.side_effect = AuthenticationRequiredError()
-    response = await client.post("/api/v1/auth/logout")
-    assert response.status_code == 401
-    assert "set-cookie" not in response.headers
 
 
 async def test_logout_all_clears_cookie_without_renewal(client, auth_service):
@@ -312,119 +314,9 @@ async def test_app_settings_control_cookies_and_cors(application):
     assert response.headers["access-control-allow-origin"] == "http://localhost:3000"
 
 
-@pytest.mark.parametrize(
-    "csrf_headers",
-    [
-        {"Sec-Fetch-Site": "cross-site", "Origin": ORIGIN},
-        {"Sec-Fetch-Site": "cross-site"},
-        {"Sec-Fetch-Site": "same-site", "Origin": "https://promo.example.com"},
-        {"Sec-Fetch-Site": "same-site"},
-        {"Sec-Fetch-Site": "unknown"},
-        {"Origin": "https://evil.example.com"},
-        {"Origin": "null"},
-    ],
-)
-async def test_csrf_rejects_untrusted_unsafe_requests(client, auth_service, csrf_headers):
-    response = await client.post("/api/v1/auth/logout", headers=csrf_headers)
-    assert response.status_code == 403
-    assert response.json() == {"detail": "CSRF check failed"}
-    auth_service.logout.assert_not_awaited()
-
-
-@pytest.mark.parametrize(
-    "csrf_headers",
-    [
-        {"Sec-Fetch-Site": "same-site", "Origin": ORIGIN},
-        {"Sec-Fetch-Site": "same-origin", "Origin": "https://api.example.com"},
-        {"Sec-Fetch-Site": "same-origin"},
-        {"Sec-Fetch-Site": "none"},
-    ],
-)
-async def test_csrf_allows_trusted_unsafe_requests(client, auth_service, csrf_headers):
-    token = new_token()
-    response = await client.post(
-        "/api/v1/auth/logout",
-        headers={**csrf_headers, "Cookie": f"__Host-session={token}"},
-    )
-    assert response.status_code == 204
-    auth_service.logout.assert_awaited_once_with(token)
-
-
-async def test_csrf_ignores_safe_get_requests(client):
-    response = await client.get("/health", headers={"Sec-Fetch-Site": "cross-site"})
-    assert response.status_code == 200
-
-
-def test_blank_optional_revalidation_env_normalized_to_none():
-    settings = make_settings(web_revalidate_url="  ", web_revalidate_secret="")
-    assert settings.web_revalidate_url is None
-    assert settings.web_revalidate_secret is None
-
-
-def test_invalid_revalidation_url_rejected():
-    with pytest.raises(ValidationError):
-        make_settings(web_revalidate_url="not-a-url", web_revalidate_secret="secret")
-
-
-@pytest.mark.parametrize(
-    "overrides",
-    [
-        {"web_revalidate_url": "http://web:3000/api/revalidate"},
-        {"web_revalidate_secret": "secret"},
-    ],
-)
-def test_revalidation_requires_both_url_and_secret(overrides):
-    with pytest.raises(ValidationError):
-        make_settings(**overrides)
-
-
-def test_schedule_revalidation_only_when_configured():
-    tasks = BackgroundTasks()
-    schedule_revalidation(tasks, make_settings(), "catalog")
-    assert not tasks.tasks
-
-    configured = make_settings(
-        web_revalidate_url="http://web:3000/api/revalidate",
-        web_revalidate_secret="secret",
-    )
-    schedule_revalidation(tasks, configured, "catalog")
-    assert len(tasks.tasks) == 1
-
-
 async def test_trusted_host_rejects_untrusted_host(client):
     response = await client.get("/health", headers={"Host": "evil.example.com"})
     assert response.status_code == 400
-
-
-async def test_security_headers_and_request_id_handling(client):
-    health = await client.get("/health", headers={"X-Request-ID": "req-123_abc"})
-    assert health.status_code == 200
-    assert health.headers["x-content-type-options"] == "nosniff"
-    assert health.headers["x-frame-options"] == "DENY"
-    assert health.headers["referrer-policy"] == "strict-origin-when-cross-origin"
-    assert health.headers["x-request-id"] == "req-123_abc"
-    assert "cache-control" not in health.headers
-
-    sanitized = await client.get("/health", headers={"X-Request-ID": "bad\nvalue"})
-    assert sanitized.headers["x-request-id"] != "bad\nvalue"
-    assert len(sanitized.headers["x-request-id"]) == 32
-
-    login = await client.post("/api/v1/auth/login", json=BODY, headers=HEADERS)
-    assert login.status_code == 200
-    assert login.headers["cache-control"] == "no-store"
-    assert login.headers["access-control-expose-headers"] == "X-Request-ID"
-
-
-async def test_cookie_authenticated_request_sets_no_store(client, auth_service):
-    now = datetime.now(UTC)
-    auth_service.verify_session.return_value = CurrentSession(
-        user=UserRead(id=uuid4(), login="User", created_at=now),
-        session_expires_at=now + timedelta(days=20),
-        refreshed=False,
-    )
-    response = await client.get("/health", headers={"Cookie": f"__Host-session={new_token()}"})
-    assert response.status_code == 200
-    assert response.headers["cache-control"] == "no-store"
 
 
 @pytest.mark.parametrize("refreshed", [False, True])

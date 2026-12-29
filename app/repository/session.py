@@ -5,6 +5,7 @@ from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.session import Session
+from app.models.user import User
 
 
 class SessionRepository:
@@ -15,9 +16,24 @@ class SessionRepository:
         self.db.add(session)
 
     async def get_active(self, digest: str, now: datetime) -> Session | None:
-        stmt = select(Session).where(Session.token_hash == digest, Session.expires_at > now)
+        stmt = select(Session).where(Session.token == digest, Session.expires_at > now)
         result = await self.db.execute(stmt)
         return result.scalar_one_or_none()
+
+    async def get_active_with_user(
+        self, digest: str, now: datetime
+    ) -> tuple[Session, User] | None:
+        stmt = (
+            select(Session, User)
+            .join(User, Session.user_id == User.id)
+            .where(Session.token == digest, Session.expires_at > now)
+        )
+        result = await self.db.execute(stmt)
+        row = result.one_or_none()
+        if row is None:
+            return None
+        session, user = row
+        return session, user
 
     async def refresh(
         self, session_id: UUID, now: datetime, expires_at: datetime
@@ -36,7 +52,7 @@ class SessionRepository:
     async def delete_active(self, digest: str, now: datetime) -> UUID | None:
         stmt = (
             delete(Session)
-            .where(Session.token_hash == digest, Session.expires_at > now)
+            .where(Session.token == digest, Session.expires_at > now)
             .returning(Session.id)
         )
         result = await self.db.execute(stmt)
@@ -45,8 +61,3 @@ class SessionRepository:
     async def delete_by_user_id(self, user_id: UUID) -> None:
         stmt = delete(Session).where(Session.user_id == user_id)
         await self.db.execute(stmt)
-
-    async def delete_expired(self, now: datetime) -> int:
-        stmt = delete(Session).where(Session.expires_at <= now)
-        result = await self.db.execute(stmt)
-        return result.rowcount or 0

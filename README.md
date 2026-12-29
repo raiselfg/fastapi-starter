@@ -6,7 +6,7 @@
 - **Container Port:** `8000`
 - **Порты на хост:** не публиковать `8000` наружу — доступ только через Traefik и внутреннюю сеть Docker (`--forwarded-allow-ips='*'` доверяет заголовкам прокси внутри изолированной сети)
 - **Healthcheck:** встроен в `Dockerfile` (`GET /ready`, каждые `15s`, timeout `5s`, start period `15s`)
-- **Миграции:** запускаются автоматически при старте контейнера (`alembic upgrade head`) с блокировкой `pg_advisory_lock`
+- **Миграции:** запускаются автоматически при старте контейнера (`alembic upgrade head`) с транзакционной блокировкой `pg_advisory_xact_lock`
 
 ## Переменные окружения
 
@@ -16,43 +16,51 @@
 
 ### Runtime (Environment)
 
+Все переменные обязательны — при отсутствии или пустом значении любой из них приложение не запустится.
+
 | Переменная | Обязательна | Пример для production | Примечание |
 | --- | --- | --- | --- |
-| `APP_ENV` | да | `production` | Отключает `/docs`, `/redoc`, `/openapi.json`, включает JSON-логи и строгую валидацию |
+| `APP_ENV` | да | `production` | Отключает `/docs`, `/redoc`, `/openapi.json` и включает строгую валидацию |
 | `IS_REGISTRATION_DISABLED` | да | `true` | Для создания первого пользователя временно ставьте `false`, затем переключите на `true` |
 | `POSTGRES_HOST` | да | `postgres` | Имя сервиса PostgreSQL во внутренней сети Docker |
-| `POSTGRES_PORT` | да | `5432` | Порт PostgreSQL |
+| `POSTGRES_PORT` | да | `5432` | Порт PostgreSQL (`1..65535`) |
 | `POSTGRES_USER` | да | `app` | Пользователь БД |
 | `POSTGRES_PASSWORD` | да | `strong-password` | Пароль БД |
 | `POSTGRES_DB` | да | `app` | Имя БД |
-| `RUSTFS_ACCESS_KEY` | да | `access-key` | Ключ доступа S3 / RustFS |
-| `RUSTFS_SECRET_KEY` | да | `secret-key` | Секретный ключ S3 / RustFS |
-| `RUSTFS_REGION` | да | `eu-central-1` | Регион бакета |
+| `S3_ACCESS_KEY` | да | `access-key` | Ключ доступа S3-совместимого хранилища (RustFS, MinIO, R2, AWS S3) |
+| `S3_SECRET_KEY` | да | `secret-key` | Секретный ключ S3-совместимого хранилища |
+| `S3_REGION` | да | `eu-central-1` | Регион бакета |
 | `S3_BUCKET` | да | `public` | Имя бакета |
-| `S3_ENDPOINT_URL` | да | `http://rustfs:9000` | Внутренний Docker-адрес S3 / RustFS для `boto3` |
-| `ALLOWED_ORIGINS` | да | `["https://admin.example.com"]` | JSON-массив доверенных origin админки (не должен быть пустым в `production`) |
-| `ALLOWED_HOSTS` | да | `["api.example.com","api","127.0.0.1"]` | JSON-массив разрешённых `Host`: внешний домен API, внутреннее имя Docker-сервиса для Next.js и `127.0.0.1` для `HEALTHCHECK`; `*` в `production` запрещён |
+| `S3_ENDPOINT_URL` | да | `http://rustfs:9000` | Внутренний URL S3-хранилища для `boto3` |
+| `ALLOWED_ORIGINS` | да | `["https://admin.example.com"]` | JSON-массив доверенных origin (не должен быть пустым в `production`) |
+| `ALLOWED_HOSTS` | да | `["api.example.com","api","127.0.0.1"]` | JSON-массив разрешённых `Host`: внешний домен API, внутреннее имя Docker-сервиса и `127.0.0.1` для `HEALTHCHECK`; `*` в `production` запрещён |
 | `SESSION_TTL_SECONDS` | да | `2592000` | Время жизни сессии в секундах (30 дней) |
 | `ALLOW_INSECURE_COOKIES` | да | `false` | В `production` обязательно `false` (включает `__Host-session` и `Secure`) |
-| `LOG_LEVEL` | нет | `INFO` | `DEBUG`, `INFO`, `WARNING` или `ERROR` (по умолчанию `INFO`) |
-| `WEB_REVALIDATE_URL` | нет | `http://site:3000/api/revalidate` | Внутренний Docker URL Next.js для сброса кэша; задаётся только в паре с `WEB_REVALIDATE_SECRET` |
-| `WEB_REVALIDATE_SECRET` | нет | `shared-random-secret` | Должен совпадать с `REVALIDATE_SECRET` в сервисе сайта; задаётся только в паре с `WEB_REVALIDATE_URL` |
+
+## Локальное хранилище S3 (RustFS)
+
+После `docker compose up -d` откройте консоль RustFS на `http://127.0.0.1:9001`, войдите с `S3_ACCESS_KEY` / `S3_SECRET_KEY` и создайте бакет с именем из `S3_BUCKET` перед первым `POST /api/v1/media`.
 
 ## Домены и cookies
 
-- API и админка должны работать по **HTTPS** на **одном корневом домене** (например, `api.example.com` и `admin.example.com`): используются cookie `__Host-session` с `SameSite=Lax` и проверка `Sec-Fetch-Site: same-site` + `Origin` в `CsrfMiddleware`.
-- Публичный бакет RustFS (`media.example.com`) выносите на отдельный поддомен, чтобы загруженные файлы не делили origin и cookies с админкой.
-- Для Next.js внутри Dokploy задавайте внутренний адрес `http://<service-name>:8000/api/v1` и не забудьте добавить `<service-name>` в `ALLOWED_HOSTS`.
+- API и админка должны работать по **HTTPS** на **одном корневом домене** (например, `api.example.com` и `admin.example.com`): используются cookie `__Host-session` с `SameSite=Lax`.
+- Публичный бакет S3/RustFS (`media.example.com`) выносите на отдельный поддомен, чтобы загруженные файлы не делили origin и cookies с админкой.
+- Для SSR-фронта внутри Dokploy задавайте внутренний адрес `http://<service-name>:8000/api/v1` и не забудьте добавить `<service-name>` в `ALLOWED_HOSTS`.
 
 ## Настройка Traefik в Dokploy
 
-Вынесите ограничения размера тела запроса и rate limiting на уровень Traefik (динамическая конфигурация Dokploy или labels сервиса). В самом FastAPI уже включён `GZipMiddleware` (`minimum_size=500`), поэтому добавлять `compress` middleware в Traefik для роутера API не нужно.
+Ограничения размера тела запроса, rate limiting и HSTS удобно выносить на уровень Traefik (динамическая конфигурация Dokploy или labels сервиса). В самом FastAPI уже включён `GZipMiddleware` (`minimum_size=500`), поэтому добавлять `compress` middleware в Traefik для роутера API не нужно.
 
 Пример динамической конфигурации Traefik (замените `api.example.com` и имя сервиса `api-service` на ваши):
 
 ```yaml
 http:
   middlewares:
+    api-hsts:
+      headers:
+        stsSeconds: 31536000
+        stsIncludeSubdomains: true
+
     api-rate-limit:
       rateLimit:
         average: 60
@@ -81,6 +89,7 @@ http:
       tls:
         certResolver: letsencrypt
       middlewares:
+        - api-hsts
         - api-auth-rate-limit
         - api-body-default
       service: api-service
@@ -93,6 +102,7 @@ http:
       tls:
         certResolver: letsencrypt
       middlewares:
+        - api-hsts
         - api-rate-limit
         - api-body-media
       service: api-service
@@ -105,6 +115,7 @@ http:
       tls:
         certResolver: letsencrypt
       middlewares:
+        - api-hsts
         - api-rate-limit
         - api-body-default
       service: api-service
@@ -114,5 +125,5 @@ http:
 ## Первичная регистрация администратора
 
 1. При первом запуске задайте `IS_REGISTRATION_DISABLED=false`.
-2. Создайте учётную запись через `POST https://api.example.com/api/v1/auth/register` (пароль от 8 до 128 символов).
+2. Создайте учётную запись через Swagger (`/docs`) или `POST https://api.example.com/api/v1/auth/register` (пароль от 8 до 128 символов, логин регистрозависимый).
 3. Переключите `IS_REGISTRATION_DISABLED=true` и перезапустите сервис (Redeploy).

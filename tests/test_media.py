@@ -10,9 +10,9 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from PIL import Image
 from sqlalchemy.engine import Result
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-import app.core.config as config_module
 import app.services.media as media_service_module
 from app.api.dependencies import get_auth_service, get_media_service
 from app.core.security import new_token
@@ -25,6 +25,7 @@ from app.services.media import (
     MEDIA_CACHE_CONTROL,
     EmptyMediaError,
     InvalidImageError,
+    MediaInUseError,
     MediaNotFoundError,
     MediaService,
     MediaTooLargeError,
@@ -62,39 +63,9 @@ def test_detect_file_type_unknown_binary_returns_empty_ext():
     assert file_type == ("application/octet-stream", "")
 
 
-@pytest.mark.parametrize(
-    ("entries", "expected"),
-    [
-        (
-            {
-                "[Content_Types].xml": b"<Types/>",
-                "word/document.xml": b"<document/>",
-            },
-            (
-                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                "docx",
-            ),
-        ),
-        (
-            {
-                "[Content_Types].xml": b"<Types/>",
-                "xl/workbook.xml": b"<workbook/>",
-            },
-            (
-                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                "xlsx",
-            ),
-        ),
-        (
-            {"mimetype": b"application/vnd.oasis.opendocument.text"},
-            ("application/vnd.oasis.opendocument.text", "odt"),
-        ),
-    ],
-)
-def test_detect_file_type_identifies_zip_office_documents(entries, expected):
-    buf = io.BytesIO(make_zip_bytes(entries))
-    file_type = detect_file_type(buf)
-    assert file_type == expected
+def test_detect_file_type_identifies_pdf():
+    buf = io.BytesIO(b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n")
+    assert detect_file_type(buf) == ("application/pdf", "pdf")
     assert buf.tell() == 0
 
 
@@ -108,10 +79,22 @@ def test_optimize_image_resizes_and_converts_to_webp():
 
     optimized = optimize_image(buf)
 
-    assert optimized.tell() == 0
-    with Image.open(optimized) as img:
+    assert optimized.data.tell() == 0
+    assert (optimized.width, optimized.height) == (1600, 900)
+    with Image.open(optimized.data) as img:
         assert img.format == "WEBP"
         assert img.size == (1600, 900)
+
+
+def test_optimize_image_preserves_portrait_orientation():
+    buf = io.BytesIO(make_png_bytes((1800, 3200)))
+
+    optimized = optimize_image(buf)
+
+    assert (optimized.width, optimized.height) == (900, 1600)
+    with Image.open(optimized.data) as img:
+        assert img.format == "WEBP"
+        assert img.size == (900, 1600)
 
 
 @pytest.fixture
@@ -123,16 +106,14 @@ def media_service():
 
 
 async def test_upload_media_optimizes_image_and_saves_record(media_service):
-    media = await media_service.upload_media(
-        io.BytesIO(make_png_bytes((200, 100))),
-        original_filename="avatar.png",
-    )
+    media = await media_service.upload_media(io.BytesIO(make_png_bytes((200, 100))))
 
     assert media.bucket == "media-bucket"
     assert media.key.endswith(".webp")
     assert media.mime_type == "image/webp"
     assert media.size_bytes > 0
-    assert media.original_filename == "avatar.png"
+    assert media.width == 200
+    assert media.height == 100
     media_service.s3.upload_fileobj.assert_called_once()
     call_args = media_service.s3.upload_fileobj.call_args
     assert call_args.args[1:] == ("media-bucket", media.key)
@@ -144,44 +125,16 @@ async def test_upload_media_optimizes_image_and_saves_record(media_service):
     media_service.db.commit.assert_awaited_once()
 
 
-async def test_upload_media_keeps_non_image_file_as_is(media_service):
+async def test_upload_media_keeps_pdf_as_is(media_service):
     pdf_bytes = b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n"
 
-    media = await media_service.upload_media(io.BytesIO(pdf_bytes), original_filename="doc.pdf")
+    media = await media_service.upload_media(io.BytesIO(pdf_bytes))
 
     assert media.key.endswith(".pdf")
     assert media.mime_type == "application/pdf"
     assert media.size_bytes == len(pdf_bytes)
-    assert media.original_filename == "doc.pdf"
-
-
-@pytest.mark.parametrize(
-    ("payload", "filename", "expected_ext", "expected_mime"),
-    [
-        (
-            make_zip_bytes(
-                {
-                    "[Content_Types].xml": b"<Types/>",
-                    "word/document.xml": b"<document/>",
-                }
-            ),
-            "contract.docx",
-            ".docx",
-            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-        ),
-        (b"col1,col2\n1,2\n", "report.csv", ".csv", "text/csv"),
-        (b"Plain text note\n", "notes.txt", ".txt", "text/plain"),
-    ],
-)
-async def test_upload_media_accepts_safe_documents(
-    media_service, payload, filename, expected_ext, expected_mime
-):
-    media = await media_service.upload_media(io.BytesIO(payload), original_filename=filename)
-
-    assert media.key.endswith(expected_ext)
-    assert media.mime_type == expected_mime
-    assert media.size_bytes == len(payload)
-    assert media.original_filename == filename
+    assert media.width is None
+    assert media.height is None
 
 
 async def test_upload_media_rejects_empty_stream(media_service):
@@ -206,10 +159,18 @@ async def test_upload_media_rejects_oversized_file(media_service, monkeypatch):
 @pytest.mark.parametrize(
     "payload",
     [
+        b"Plain text note\n",
+        b"col1,col2\n1,2\n",
         b"<html><body><script>alert(1)</script></body></html>",
         b'<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>',
         b"#!/bin/sh\necho hi\n",
         b"<?xml version='1.0'?><root/>",
+        make_zip_bytes(
+            {
+                "[Content_Types].xml": b"<Types/>",
+                "word/document.xml": b"<document/>",
+            }
+        ),
         make_zip_bytes({"readme.txt": b"plain zip archive"}),
         b"\x00\x01\x02\x03\x04\x05",
     ],
@@ -222,20 +183,11 @@ async def test_upload_media_rejects_disallowed_mime_type(media_service, payload)
     media_service.db.add.assert_not_called()
 
 
-@pytest.mark.parametrize("filename", ["page.html", "vector.svg", "script.sh", "app.exe"])
-async def test_upload_media_rejects_dangerous_filename_extension(media_service, filename):
-    with pytest.raises(UnsupportedMediaTypeError):
-        await media_service.upload_media(io.BytesIO(b"hello world"), original_filename=filename)
-
-    media_service.s3.upload_fileobj.assert_not_called()
-    media_service.db.add.assert_not_called()
-
-
 async def test_upload_media_rejects_corrupted_image(media_service):
     corrupted_png = make_png_bytes()[:30]
 
     with pytest.raises(InvalidImageError):
-        await media_service.upload_media(io.BytesIO(corrupted_png), original_filename="bad.png")
+        await media_service.upload_media(io.BytesIO(corrupted_png))
 
     media_service.s3.upload_fileobj.assert_not_called()
     media_service.db.add.assert_not_called()
@@ -245,9 +197,7 @@ async def test_upload_media_rejects_decompression_bomb(media_service, monkeypatc
     monkeypatch.setattr(Image, "MAX_IMAGE_PIXELS", 100)
 
     with pytest.raises(MediaTooLargeError):
-        await media_service.upload_media(
-            io.BytesIO(make_png_bytes((64, 64))), original_filename="bomb.png"
-        )
+        await media_service.upload_media(io.BytesIO(make_png_bytes((64, 64))))
 
     media_service.s3.upload_fileobj.assert_not_called()
     media_service.db.add.assert_not_called()
@@ -267,19 +217,41 @@ async def test_upload_media_cleans_up_s3_on_commit_error(media_service):
     )
 
 
-async def test_delete_media_removes_db_row_and_s3_object(media_service):
+async def test_upload_media_preserves_db_error_when_s3_cleanup_fails(media_service):
+    media_service.db.commit.side_effect = RuntimeError("db down")
+    media_service.s3.delete_object.side_effect = RuntimeError("s3 cleanup failed")
+
+    with pytest.raises(RuntimeError, match="db down"):
+        await media_service.upload_media(io.BytesIO(b"%PDF-1.4\n"))
+
+    media_service.db.rollback.assert_awaited_once()
+    media_service.s3.delete_object.assert_called_once()
+
+
+async def test_delete_media_commits_before_deleting_s3_object(media_service):
     record = Media(id=uuid4(), bucket="media-bucket", key="item.webp")
     result = Mock(spec=Result)
     result.scalar_one_or_none.return_value = record
     media_service.db.execute.return_value = result
 
+    events: list[str] = []
+
+    async def record_commit():
+        events.append("commit")
+
+    def record_s3_delete(*, Bucket, Key):
+        events.append("s3_delete")
+
+    media_service.db.commit.side_effect = record_commit
+    media_service.s3.delete_object.side_effect = record_s3_delete
+
     await media_service.delete_media(record.id)
 
+    assert events == ["commit", "s3_delete"]
     media_service.s3.delete_object.assert_called_once_with(
         Bucket="media-bucket",
         Key="item.webp",
     )
-    media_service.db.commit.assert_awaited_once()
 
 
 async def test_delete_media_raises_when_missing(media_service):
@@ -294,17 +266,29 @@ async def test_delete_media_raises_when_missing(media_service):
     media_service.db.commit.assert_not_awaited()
 
 
-async def test_delete_media_rolls_back_on_s3_error(media_service):
+async def test_delete_media_suppresses_s3_error_after_commit(media_service):
     record = Media(id=uuid4(), bucket="media-bucket", key="item.webp")
     result = Mock(spec=Result)
     result.scalar_one_or_none.return_value = record
     media_service.db.execute.return_value = result
     media_service.s3.delete_object.side_effect = RuntimeError("s3 down")
 
-    with pytest.raises(RuntimeError, match="s3 down"):
-        await media_service.delete_media(record.id)
+    await media_service.delete_media(record.id)
+
+    media_service.db.commit.assert_awaited_once()
+    media_service.db.rollback.assert_not_awaited()
+
+
+async def test_delete_media_maps_fk_violation_to_in_use(media_service):
+    orig = Exception()
+    orig.pgcode = "23503"
+    media_service.db.execute.side_effect = IntegrityError("delete", {}, orig)
+
+    with pytest.raises(MediaInUseError):
+        await media_service.delete_media(uuid4())
 
     media_service.db.rollback.assert_awaited_once()
+    media_service.s3.delete_object.assert_not_called()
     media_service.db.commit.assert_not_awaited()
 
 
@@ -316,6 +300,8 @@ async def test_list_media_returns_records_from_repository(media_service):
             key="first.webp",
             mime_type="image/webp",
             size_bytes=100,
+            width=800,
+            height=600,
             created_at=datetime.now(UTC),
         ),
         Media(
@@ -324,6 +310,8 @@ async def test_list_media_returns_records_from_repository(media_service):
             key="second.pdf",
             mime_type="application/pdf",
             size_bytes=200,
+            width=None,
+            height=None,
             created_at=datetime.now(UTC),
         ),
     ]
@@ -346,7 +334,8 @@ def api_media_service():
         key="photo.webp",
         mime_type="image/webp",
         size_bytes=128,
-        original_filename="photo.png",
+        width=64,
+        height=64,
         created_at=datetime.now(UTC),
     )
     service.list_media.return_value = [sample]
@@ -367,10 +356,10 @@ def api_auth_service():
 
 @pytest.fixture
 async def media_client(api_media_service, api_auth_service, monkeypatch):
-    settings = make_settings()
-    monkeypatch.setattr(config_module, "get_settings", lambda: settings)
     from app.main import app
 
+    settings = make_settings()
+    monkeypatch.setattr(app.state, "settings", settings)
     cors = next(item for item in app.user_middleware if item.cls is CORSMiddleware)
     trusted_host = next(item for item in app.user_middleware if item.cls is TrustedHostMiddleware)
     monkeypatch.setitem(cors.kwargs, "allow_origins", settings.allowed_origins)
@@ -442,6 +431,8 @@ async def test_api_list_media_returns_200(media_client, api_media_service):
     assert len(payload) == 1
     assert payload[0]["bucket"] == "media-bucket"
     assert payload[0]["key"] == "photo.webp"
+    assert payload[0]["width"] == 64
+    assert payload[0]["height"] == 64
     api_media_service.list_media.assert_awaited_once()
 
 
@@ -456,7 +447,8 @@ async def test_api_upload_media_returns_201(media_client, api_media_service):
     assert payload["bucket"] == "media-bucket"
     assert payload["key"] == "photo.webp"
     assert payload["mime_type"] == "image/webp"
-    assert payload["original_filename"] == "photo.png"
+    assert payload["width"] == 64
+    assert payload["height"] == 64
     api_media_service.upload_media.assert_awaited_once()
 
 
@@ -493,10 +485,19 @@ async def test_api_delete_media_returns_204(media_client, api_media_service):
     api_media_service.delete_media.assert_awaited_once_with(media_id)
 
 
-async def test_api_delete_missing_media_returns_404(media_client, api_media_service):
-    api_media_service.delete_media.side_effect = MediaNotFoundError()
+@pytest.mark.parametrize(
+    ("error", "status_code", "detail"),
+    [
+        (MediaNotFoundError(), 404, "Media not found"),
+        (MediaInUseError(), 409, "Media is in use"),
+    ],
+)
+async def test_api_delete_media_maps_errors(
+    media_client, api_media_service, error, status_code, detail
+):
+    api_media_service.delete_media.side_effect = error
 
     response = await media_client.delete(f"/api/v1/media/{uuid4()}")
 
-    assert response.status_code == 404
-    assert response.json() == {"detail": "Media not found"}
+    assert response.status_code == status_code
+    assert response.json() == {"detail": detail}

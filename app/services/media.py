@@ -1,10 +1,11 @@
 import io
+from contextlib import suppress
 from datetime import UTC, datetime
-from pathlib import Path
-from typing import BinaryIO
+from typing import BinaryIO, Protocol
 from uuid import UUID, uuid4
 
 from PIL import Image, UnidentifiedImageError
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.concurrency import run_in_threadpool
 
@@ -13,74 +14,23 @@ from app.helpers.media import detect_file_type, optimize_image
 from app.models.media import Media
 from app.repository.media import MediaRepository
 
-IMAGE_MIMES = {"image/jpeg", "image/png", "image/webp", "image/avif"}
-DOCUMENT_MIMES = {
-    "application/pdf",
-    "application/msword",
-    "application/vnd.ms-excel",
-    "application/vnd.ms-powerpoint",
-    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-    "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-    "application/vnd.oasis.opendocument.text",
-    "application/vnd.oasis.opendocument.spreadsheet",
-    "application/vnd.oasis.opendocument.presentation",
-    "application/rtf",
-    "text/rtf",
-    "text/plain",
-    "text/csv",
-    "application/csv",
-    "text/tab-separated-values",
-    "text/markdown",
-    "application/epub+zip",
-}
-ALLOWED_MIMES = IMAGE_MIMES | DOCUMENT_MIMES
-DANGEROUS_EXTENSIONS = frozenset(
-    {
-        ".html",
-        ".htm",
-        ".xhtml",
-        ".xht",
-        ".shtml",
-        ".mht",
-        ".mhtml",
-        ".xml",
-        ".svg",
-        ".svgz",
-        ".js",
-        ".mjs",
-        ".cjs",
-        ".jsx",
-        ".ts",
-        ".tsx",
-        ".sh",
-        ".bash",
-        ".zsh",
-        ".bat",
-        ".cmd",
-        ".ps1",
-        ".vbs",
-        ".vbe",
-        ".hta",
-        ".exe",
-        ".msi",
-        ".com",
-        ".scr",
-        ".pif",
-        ".dll",
-        ".php",
-        ".phtml",
-        ".asp",
-        ".aspx",
-        ".jsp",
-        ".py",
-        ".rb",
-        ".pl",
-        ".lnk",
-    }
-)
+IMAGE_MIMES = frozenset({"image/jpeg", "image/png", "image/webp", "image/avif"})
+ALLOWED_MIMES = IMAGE_MIMES | {"application/pdf"}
 MAX_MEDIA_SIZE_BYTES = 10 * 1024 * 1024
 MEDIA_CACHE_CONTROL = "public, max-age=31536000, immutable"
+PG_FOREIGN_KEY_VIOLATION = "23503"
+
+
+class S3Client(Protocol):
+    def upload_fileobj(
+        self,
+        Fileobj: BinaryIO,
+        Bucket: str,
+        Key: str,
+        ExtraArgs: dict[str, str] | None = None,
+    ) -> None: ...
+
+    def delete_object(self, Bucket: str, Key: str) -> object: ...
 
 
 class EmptyMediaError(Exception):
@@ -103,6 +53,10 @@ class MediaNotFoundError(Exception):
     pass
 
 
+class MediaInUseError(Exception):
+    pass
+
+
 def _get_stream_size(source: BinaryIO) -> int:
     source.seek(0, io.SEEK_END)
     size = source.tell()
@@ -111,7 +65,7 @@ def _get_stream_size(source: BinaryIO) -> int:
 
 
 class MediaService:
-    def __init__(self, db: AsyncSession, s3, settings: Settings) -> None:
+    def __init__(self, db: AsyncSession, s3: S3Client, settings: Settings) -> None:
         self.db = db
         self.media = MediaRepository(db)
         self.s3 = s3
@@ -120,11 +74,7 @@ class MediaService:
     async def list_media(self) -> list[Media]:
         return await self.media.list_all()
 
-    async def upload_media(
-        self,
-        source: BinaryIO,
-        original_filename: str | None = None,
-    ) -> Media:
+    async def upload_media(self, source: BinaryIO) -> Media:
         bucket = self.settings.s3_bucket
         input_size = await run_in_threadpool(_get_stream_size, source)
         if input_size == 0:
@@ -132,11 +82,8 @@ class MediaService:
         if input_size > MAX_MEDIA_SIZE_BYTES:
             raise MediaTooLargeError("Uploaded file is too large")
 
-        if original_filename and Path(original_filename).suffix.lower() in DANGEROUS_EXTENSIONS:
-            raise UnsupportedMediaTypeError("Dangerous file extension is not allowed")
-
         try:
-            mime_type, ext = await run_in_threadpool(detect_file_type, source, original_filename)
+            mime_type, ext = await run_in_threadpool(detect_file_type, source)
         except ValueError as exc:
             raise EmptyMediaError("Uploaded file is empty") from exc
 
@@ -145,21 +92,26 @@ class MediaService:
 
         upload_source = source
         size_bytes = input_size
+        width: int | None = None
+        height: int | None = None
         should_close = False
 
         if mime_type in IMAGE_MIMES:
             try:
-                upload_source = await run_in_threadpool(optimize_image, source)
+                optimized = await run_in_threadpool(optimize_image, source)
             except Image.DecompressionBombError as exc:
                 raise MediaTooLargeError("Image exceeds maximum allowed pixels") from exc
             except (UnidentifiedImageError, OSError) as exc:
                 raise InvalidImageError("Invalid or corrupted image") from exc
+            upload_source = optimized.data
+            width = optimized.width
+            height = optimized.height
             mime_type = "image/webp"
             ext = "webp"
             should_close = True
             size_bytes = await run_in_threadpool(_get_stream_size, upload_source)
 
-        key = f"{uuid4()}.{ext}" if ext else str(uuid4())
+        key = f"{uuid4()}.{ext}"
 
         try:
             await run_in_threadpool(
@@ -182,7 +134,8 @@ class MediaService:
             key=key,
             mime_type=mime_type,
             size_bytes=size_bytes,
-            original_filename=original_filename[:255] if original_filename else None,
+            width=width,
+            height=height,
             created_at=datetime.now(UTC),
         )
 
@@ -191,19 +144,27 @@ class MediaService:
             await self.db.commit()
         except Exception:
             await self.db.rollback()
-            await run_in_threadpool(self.s3.delete_object, Bucket=bucket, Key=key)
+            with suppress(Exception):
+                await run_in_threadpool(self.s3.delete_object, Bucket=bucket, Key=key)
             raise
 
         return media
 
     async def delete_media(self, media_id: UUID) -> None:
-        media = await self.media.delete_by_id(media_id)
+        try:
+            media = await self.media.delete_by_id(media_id)
+        except IntegrityError as exc:
+            await self.db.rollback()
+            cause = getattr(exc.orig, "__cause__", None)
+            pgcode = getattr(exc.orig, "pgcode", None) or getattr(cause, "pgcode", None)
+            if pgcode == PG_FOREIGN_KEY_VIOLATION:
+                raise MediaInUseError("Media is in use") from None
+            raise
+
         if media is None:
             raise MediaNotFoundError("Media not found")
 
-        try:
+        await self.db.commit()
+
+        with suppress(Exception):
             await run_in_threadpool(self.s3.delete_object, Bucket=media.bucket, Key=media.key)
-            await self.db.commit()
-        except Exception:
-            await self.db.rollback()
-            raise

@@ -1,13 +1,14 @@
 from fastapi import Response
 
-from app.core import config
+from app.core.config import Settings
 
 
 def set_session_cookie(
-    response: Response, token: str, max_age: int | None = None
+    response: Response,
+    token: str,
+    settings: Settings,
+    max_age: int | None = None,
 ) -> None:
-    settings = config.get_settings()
-
     response.set_cookie(
         key=settings.cookie_name,
         value=token,
@@ -19,9 +20,7 @@ def set_session_cookie(
     )
 
 
-def clear_session_cookie(response: Response) -> None:
-    settings = config.get_settings()
-
+def clear_session_cookie(response: Response, settings: Settings) -> None:
     response.delete_cookie(
         key=settings.cookie_name,
         path="/",

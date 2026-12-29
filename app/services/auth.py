@@ -19,7 +19,6 @@ from app.models.user import User
 from app.repository.session import SessionRepository
 from app.repository.user import UserRepository
 from app.schemas.user import UserRead
-from app.services.session_cache import CachedSession, SessionCache
 
 
 class LoginAlreadyExistsError(Exception):
@@ -37,8 +36,10 @@ class InvalidCurrentPasswordError(Exception):
 class AuthenticationRequiredError(Exception):
     pass
 
+
 class RegistrationDisabledError(Exception):
     pass
+
 
 @dataclass(frozen=True)
 class CurrentSession:
@@ -48,30 +49,26 @@ class CurrentSession:
 
 
 class AuthService:
-    def __init__(
-        self,
-        db: AsyncSession,
-        settings: Settings,
-        session_cache: SessionCache | None = None,
-    ):
+    def __init__(self, db: AsyncSession, settings: Settings):
         self.db = db
         self.users = UserRepository(db)
         self.sessions = SessionRepository(db)
         self.settings = settings
-        self.session_cache = session_cache
 
     async def register(self, login: str, password: str) -> User:
         if self.settings.is_registration_disabled:
             raise RegistrationDisabledError("Registration is disabled")
-        
+
         if await self.users.by_login(login) is not None:
             raise LoginAlreadyExistsError("Login already taken")
 
+        now = datetime.now(UTC)
         user = User(
             id=uuid4(),
             login=login,
-            password_hash=await hash_password(password),
-            created_at=datetime.now(UTC),
+            password=await hash_password(password),
+            created_at=now,
+            updated_at=now,
         )
 
         try:
@@ -88,21 +85,22 @@ class AuthService:
 
     async def login(self, login: str, password: str) -> tuple[User, str]:
         user = await self.users.by_login(login)
-        verified = await verify_password(user.password_hash if user else None, password)
+        verified = await verify_password(user.password if user else None, password)
 
         if user is None or not verified:
             raise InvalidCredentialsError("Invalid login or password")
 
-        if needs_rehash(user.password_hash):
-            user.password_hash = await hash_password(password)
+        if needs_rehash(user.password):
+            user.password = await hash_password(password)
 
         now = datetime.now(UTC)
         token = new_token()
         session = Session(
             id=uuid4(),
             user_id=user.id,
-            token_hash=token_hash(token),
+            token=token_hash(token),
             expires_at=now + timedelta(seconds=self.settings.session_ttl_seconds),
+            created_at=now,
         )
 
         self.sessions.add(session)
@@ -121,36 +119,21 @@ class AuthService:
         return session
 
     async def _require_active_user(self, token: str | None, now: datetime) -> tuple[Session, User]:
-        session = await self._require_active_session(token, now)
-        user = await self.users.by_id(session.user_id)
-        if user is None:
+        if token is None or not has_session_token_format(token):
             raise AuthenticationRequiredError("Authentication required")
 
-        return session, user
+        pair = await self.sessions.get_active_with_user(token_hash(token), now)
+        if pair is None:
+            raise AuthenticationRequiredError("Authentication required")
+
+        return pair
 
     def _needs_refresh(self, expires_at: datetime, now: datetime) -> bool:
         return (expires_at - now) < timedelta(seconds=self.settings.session_ttl_seconds / 3)
 
     async def verify_session(self, token: str | None) -> CurrentSession:
-        if token is None or not has_session_token_format(token):
-            raise AuthenticationRequiredError("Authentication required")
-
-        digest = token_hash(token)
         now = datetime.now(UTC)
-        cache_version = self.session_cache.version if self.session_cache is not None else None
-
-        if self.session_cache is not None:
-            cached = self.session_cache.get(digest, now)
-            if cached is not None and not self._needs_refresh(cached.session_expires_at, now):
-                return CurrentSession(cached.user, cached.session_expires_at, refreshed=False)
-
-        session = await self.sessions.get_active(digest, now)
-        if session is None:
-            raise AuthenticationRequiredError("Authentication required")
-
-        user = await self.users.by_id(session.user_id)
-        if user is None:
-            raise AuthenticationRequiredError("Authentication required")
+        session, user = await self._require_active_user(token, now)
 
         was_refreshed = self._needs_refresh(session.expires_at, now)
         if was_refreshed:
@@ -165,33 +148,20 @@ class AuthService:
             expires_at = session.expires_at
 
         user_read = UserRead.model_validate(user)
-        if self.session_cache is not None:
-            self.session_cache.set(
-                digest,
-                CachedSession(user_read, expires_at),
-                expected_version=cache_version,
-            )
         return CurrentSession(user_read, expires_at, refreshed=was_refreshed)
 
     async def logout(self, token: str | None) -> None:
         if token is None or not has_session_token_format(token):
-            raise AuthenticationRequiredError("Authentication required")
+            return
 
-        digest = token_hash(token)
-        session_id = await self.sessions.delete_active(digest, datetime.now(UTC))
-        if session_id is None:
-            raise AuthenticationRequiredError("Authentication required")
-
-        await self.db.commit()
-        if self.session_cache is not None:
-            self.session_cache.invalidate_token(digest)
+        session_id = await self.sessions.delete_active(token_hash(token), datetime.now(UTC))
+        if session_id is not None:
+            await self.db.commit()
 
     async def logout_all(self, token: str | None) -> None:
         session = await self._require_active_session(token, datetime.now(UTC))
         await self.sessions.delete_by_user_id(session.user_id)
         await self.db.commit()
-        if self.session_cache is not None:
-            self.session_cache.invalidate_user(session.user_id)
 
     async def change_password(
         self,
@@ -201,11 +171,9 @@ class AuthService:
     ) -> None:
         _, user = await self._require_active_user(token, datetime.now(UTC))
 
-        if not await verify_password(user.password_hash, current_password):
+        if not await verify_password(user.password, current_password):
             raise InvalidCurrentPasswordError("Current password is incorrect")
 
-        user.password_hash = await hash_password(new_password)
+        user.password = await hash_password(new_password)
         await self.sessions.delete_by_user_id(user.id)
         await self.db.commit()
-        if self.session_cache is not None:
-            self.session_cache.invalidate_user(user.id)
