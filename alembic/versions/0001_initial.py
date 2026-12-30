@@ -47,7 +47,6 @@ def upgrade():
         sa.PrimaryKeyConstraint("id"),
         sa.UniqueConstraint("token", name="uq_sessions_token"),
     )
-    op.create_index("ix_sessions_expires_at", "sessions", ["expires_at"], unique=False)
     op.create_index("ix_sessions_user_id", "sessions", ["user_id"], unique=False)
     op.create_table(
         "media",
@@ -85,6 +84,5 @@ def downgrade():
     op.drop_index("ix_media_created_at", table_name="media")
     op.drop_table("media")
     op.drop_index("ix_sessions_user_id", table_name="sessions")
-    op.drop_index("ix_sessions_expires_at", table_name="sessions")
     op.drop_table("sessions")
     op.drop_table("users")

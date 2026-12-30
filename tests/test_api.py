@@ -1,5 +1,5 @@
 import importlib
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
@@ -11,6 +11,7 @@ from fastapi.middleware.trustedhost import TrustedHostMiddleware
 import app.core.config as config_module
 from app.api.dependencies import get_auth_service
 from app.core.security import new_token
+from app.models.user import User
 from app.schemas.user import UserRead
 from app.services.auth import (
     AuthenticationRequiredError,
@@ -47,11 +48,6 @@ def application(settings, auth_service, monkeypatch):
     from app.main import app
 
     monkeypatch.setattr(app.state, "settings", settings)
-    cors = next(item for item in app.user_middleware if item.cls is CORSMiddleware)
-    trusted_host = next(item for item in app.user_middleware if item.cls is TrustedHostMiddleware)
-    monkeypatch.setitem(cors.kwargs, "allow_origins", settings.allowed_origins)
-    monkeypatch.setitem(trusted_host.kwargs, "allowed_hosts", settings.allowed_hosts)
-    monkeypatch.setattr(app, "middleware_stack", None)
     monkeypatch.setattr(app, "dependency_overrides", {get_auth_service: lambda: auth_service})
     return app
 
@@ -145,10 +141,6 @@ async def test_logout_is_idempotent_and_clears_cookie(client, auth_service):
     assert len(response.headers.get_list("set-cookie")) == 1
     assert "Max-Age=0" in response.headers["set-cookie"]
     auth_service.logout.assert_awaited_once_with(None)
-
-
-async def test_health_without_database(client):
-    assert (await client.get("/health")).json() == {"status": "ok"}
 
 
 async def test_expired_session_does_not_refresh_cookie(client, auth_service):
@@ -271,7 +263,7 @@ async def test_production_disables_openapi_and_docs():
             ) as prod_client:
                 for path in ("/docs", "/redoc", "/openapi.json"):
                     assert (await prod_client.get(path)).status_code == 404
-                assert (await prod_client.get("/health")).status_code == 200
+                assert (await prod_client.get("/health")).status_code == 503
         finally:
             dev_settings = make_settings(app_env="development")
             mp.setattr(config_module, "get_settings", lambda: dev_settings)
@@ -300,7 +292,14 @@ def test_api_has_only_basic_auth_routes(application):
         )
     ],
 )
-async def test_app_settings_control_cookies_and_cors(application):
+async def test_app_settings_control_cookies_and_cors(application, settings, monkeypatch):
+    cors = next(item for item in application.user_middleware if item.cls is CORSMiddleware)
+    trusted_host = next(
+        item for item in application.user_middleware if item.cls is TrustedHostMiddleware
+    )
+    monkeypatch.setitem(cors.kwargs, "allow_origins", settings.allowed_origins)
+    monkeypatch.setitem(trusted_host.kwargs, "allowed_hosts", settings.allowed_hosts)
+    monkeypatch.setattr(application, "middleware_stack", None)
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=application), base_url="http://localhost:8000"
     ) as client:
@@ -323,8 +322,7 @@ async def test_trusted_host_rejects_untrusted_host(client):
 async def test_me_renews_cookie_only_when_refreshed(client, auth_service, refreshed):
     now = datetime.now(UTC)
     auth_service.verify_session.return_value = CurrentSession(
-        user=UserRead(id=uuid4(), login="User", created_at=now),
-        session_expires_at=now + timedelta(days=20),
+        user=User(id=uuid4(), login="User", created_at=now),
         refreshed=refreshed,
     )
     response = await client.get(

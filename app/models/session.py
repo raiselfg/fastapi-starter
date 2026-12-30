@@ -12,7 +12,6 @@ class Session(Base):
     __table_args__ = (
         UniqueConstraint("token", name="uq_sessions_token"),
         Index("ix_sessions_user_id", "user_id"),
-        Index("ix_sessions_expires_at", "expires_at"),
     )
 
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)

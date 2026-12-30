@@ -7,12 +7,11 @@ def set_session_cookie(
     response: Response,
     token: str,
     settings: Settings,
-    max_age: int | None = None,
 ) -> None:
     response.set_cookie(
         key=settings.cookie_name,
         value=token,
-        max_age=settings.session_ttl_seconds if max_age is None else max_age,
+        max_age=settings.session_ttl_seconds,
         secure=not settings.allow_insecure_cookies,
         httponly=True,
         samesite="lax",

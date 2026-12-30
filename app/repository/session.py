@@ -15,11 +15,6 @@ class SessionRepository:
     def add(self, session: Session) -> None:
         self.db.add(session)
 
-    async def get_active(self, digest: str, now: datetime) -> Session | None:
-        stmt = select(Session).where(Session.token == digest, Session.expires_at > now)
-        result = await self.db.execute(stmt)
-        return result.scalar_one_or_none()
-
     async def get_active_with_user(
         self, digest: str, now: datetime
     ) -> tuple[Session, User] | None:
@@ -37,27 +32,23 @@ class SessionRepository:
 
     async def refresh(
         self, session_id: UUID, now: datetime, expires_at: datetime
-    ) -> Session | None:
+    ) -> datetime | None:
         # Never revive a revoked/expired row or shorten it during concurrent requests.
         stmt = (
             update(Session)
             .where(Session.id == session_id, Session.expires_at > now)
             .values(expires_at=func.greatest(Session.expires_at, expires_at))
-            .returning(Session)
-            .execution_options(populate_existing=True)
+            .returning(Session.expires_at)
         )
         result = await self.db.execute(stmt)
         return result.scalar_one_or_none()
 
-    async def delete_active(self, digest: str, now: datetime) -> UUID | None:
-        stmt = (
-            delete(Session)
-            .where(Session.token == digest, Session.expires_at > now)
-            .returning(Session.id)
-        )
+    async def delete_by_token(self, digest: str) -> UUID | None:
+        stmt = delete(Session).where(Session.token == digest).returning(Session.id)
         result = await self.db.execute(stmt)
         return result.scalar_one_or_none()
 
-    async def delete_by_user_id(self, user_id: UUID) -> None:
-        stmt = delete(Session).where(Session.user_id == user_id)
-        await self.db.execute(stmt)
+    async def delete_by_user_id(self, user_id: UUID) -> list[str]:
+        stmt = delete(Session).where(Session.user_id == user_id).returning(Session.token)
+        result = await self.db.execute(stmt)
+        return list(result.scalars().all())

@@ -5,7 +5,7 @@
 - **Build Type:** `Dockerfile`
 - **Container Port:** `8000`
 - **Порты на хост:** не публиковать `8000` наружу — доступ только через Traefik и внутреннюю сеть Docker (`--forwarded-allow-ips='*'` доверяет заголовкам прокси внутри изолированной сети)
-- **Healthcheck:** встроен в `Dockerfile` (`GET /ready`, каждые `15s`, timeout `5s`, start period `15s`)
+- **Healthcheck:** встроен в `Dockerfile` (`GET /health`, каждые `15s`, timeout `5s`, start period `15s`; проверяет PostgreSQL, Redis и доступность бакета S3 — ключи `database`, `redis`, `s3` в `checks`)
 - **Миграции:** запускаются автоматически при старте контейнера (`alembic upgrade head`) с транзакционной блокировкой `pg_advisory_xact_lock`
 
 ## Переменные окружения
@@ -27,6 +27,9 @@
 | `POSTGRES_USER` | да | `app` | Пользователь БД |
 | `POSTGRES_PASSWORD` | да | `strong-password` | Пароль БД |
 | `POSTGRES_DB` | да | `app` | Имя БД |
+| `REDIS_HOST` | да | `redis` | Имя сервиса Redis во внутренней сети Docker |
+| `REDIS_PORT` | да | `6379` | Порт Redis (`1..65535`) |
+| `REDIS_PASSWORD` | да | `strong-password` | Пароль Redis |
 | `S3_ACCESS_KEY` | да | `access-key` | Ключ доступа S3-совместимого хранилища (RustFS, MinIO, R2, AWS S3) |
 | `S3_SECRET_KEY` | да | `secret-key` | Секретный ключ S3-совместимого хранилища |
 | `S3_REGION` | да | `eu-central-1` | Регион бакета |
@@ -39,7 +42,7 @@
 
 ## Локальное хранилище S3 (RustFS)
 
-После `docker compose up -d` откройте консоль RustFS на `http://127.0.0.1:9001`, войдите с `S3_ACCESS_KEY` / `S3_SECRET_KEY` и создайте бакет с именем из `S3_BUCKET` перед первым `POST /api/v1/media`.
+После `docker compose up -d` откройте консоль RustFS на `http://127.0.0.1:9001`, войдите с `S3_ACCESS_KEY` / `S3_SECRET_KEY` и создайте бакет с именем из `S3_BUCKET` — без него `GET /health` будет возвращать `503` (`s3: error`), а `POST /api/v1/media` завершится ошибкой.
 
 ## Домены и cookies
 

@@ -1,13 +1,11 @@
 import io
 import zipfile
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 import httpx
 import pytest
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from PIL import Image
 from sqlalchemy.engine import Result
 from sqlalchemy.exc import IntegrityError
@@ -16,10 +14,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 import app.services.media as media_service_module
 from app.api.dependencies import get_auth_service, get_media_service
 from app.core.security import new_token
-from app.helpers.media import detect_file_type, optimize_image
+from app.helpers.media import detect_mime_type, optimize_image
 from app.models.media import Media
+from app.models.user import User
 from app.schemas.media import MediaRead
-from app.schemas.user import UserRead
 from app.services.auth import AuthenticationRequiredError, AuthService, CurrentSession
 from app.services.media import (
     MEDIA_CACHE_CONTROL,
@@ -48,30 +46,29 @@ def make_zip_bytes(entries: dict[str, bytes]) -> bytes:
     return buf.getvalue()
 
 
-def test_detect_file_type_preserves_stream_position():
+def test_detect_mime_type_preserves_stream_position():
     buf = io.BytesIO(b"prefix" + make_png_bytes())
     buf.seek(6)
 
-    file_type = detect_file_type(buf)
+    mime_type = detect_mime_type(buf)
 
-    assert file_type == ("image/png", "png")
+    assert mime_type == "image/png"
     assert buf.tell() == 6
 
 
-def test_detect_file_type_unknown_binary_returns_empty_ext():
-    file_type = detect_file_type(io.BytesIO(b"\x00\x01\x02\x03"))
-    assert file_type == ("application/octet-stream", "")
+def test_detect_mime_type_unknown_binary():
+    assert detect_mime_type(io.BytesIO(b"\x00\x01\x02\x03")) == "application/octet-stream"
 
 
-def test_detect_file_type_identifies_pdf():
+def test_detect_mime_type_identifies_pdf():
     buf = io.BytesIO(b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n")
-    assert detect_file_type(buf) == ("application/pdf", "pdf")
+    assert detect_mime_type(buf) == "application/pdf"
     assert buf.tell() == 0
 
 
-def test_detect_file_type_rejects_empty_stream():
+def test_detect_mime_type_rejects_empty_stream():
     with pytest.raises(ValueError, match="Empty stream"):
-        detect_file_type(io.BytesIO(b""))
+        detect_mime_type(io.BytesIO(b""))
 
 
 def test_optimize_image_resizes_and_converts_to_webp():
@@ -97,6 +94,20 @@ def test_optimize_image_preserves_portrait_orientation():
         assert img.size == (900, 1600)
 
 
+def test_optimize_image_preserves_palette_png_transparency():
+    palette = Image.new("RGBA", (16, 16), (255, 0, 0, 0)).convert("P")
+    buf = io.BytesIO()
+    palette.save(buf, format="PNG", transparency=0)
+
+    optimized = optimize_image(buf)
+
+    assert optimized.size_bytes == len(optimized.data.getvalue())
+    with Image.open(optimized.data) as img:
+        assert img.format == "WEBP"
+        assert "A" in img.getbands()
+        assert img.getpixel((0, 0))[3] == 0
+
+
 @pytest.fixture
 def media_service():
     db = AsyncMock(spec=AsyncSession)
@@ -109,7 +120,7 @@ async def test_upload_media_optimizes_image_and_saves_record(media_service):
     media = await media_service.upload_media(io.BytesIO(make_png_bytes((200, 100))))
 
     assert media.bucket == "media-bucket"
-    assert media.key.endswith(".webp")
+    assert media.key == f"{media.id}.webp"
     assert media.mime_type == "image/webp"
     assert media.size_bytes > 0
     assert media.width == 200
@@ -130,7 +141,7 @@ async def test_upload_media_keeps_pdf_as_is(media_service):
 
     media = await media_service.upload_media(io.BytesIO(pdf_bytes))
 
-    assert media.key.endswith(".pdf")
+    assert media.key == f"{media.id}.pdf"
     assert media.mime_type == "application/pdf"
     assert media.size_bytes == len(pdf_bytes)
     assert media.width is None
@@ -228,6 +239,21 @@ async def test_upload_media_preserves_db_error_when_s3_cleanup_fails(media_servi
     media_service.s3.delete_object.assert_called_once()
 
 
+async def test_upload_media_cleans_up_s3_even_if_rollback_fails(media_service):
+    media_service.db.commit.side_effect = RuntimeError("db down")
+    media_service.db.rollback.side_effect = RuntimeError("rollback failed")
+
+    with pytest.raises(RuntimeError, match="db down"):
+        await media_service.upload_media(io.BytesIO(b"%PDF-1.4\n"))
+
+    media_service.db.rollback.assert_awaited_once()
+    uploaded_key = media_service.s3.upload_fileobj.call_args.args[2]
+    media_service.s3.delete_object.assert_called_once_with(
+        Bucket="media-bucket",
+        Key=uploaded_key,
+    )
+
+
 async def test_delete_media_commits_before_deleting_s3_object(media_service):
     record = Media(id=uuid4(), bucket="media-bucket", key="item.webp")
     result = Mock(spec=Result)
@@ -239,7 +265,7 @@ async def test_delete_media_commits_before_deleting_s3_object(media_service):
     async def record_commit():
         events.append("commit")
 
-    def record_s3_delete(*, Bucket, Key):
+    def record_s3_delete(Bucket, Key):
         events.append("s3_delete")
 
     media_service.db.commit.side_effect = record_commit
@@ -279,17 +305,27 @@ async def test_delete_media_suppresses_s3_error_after_commit(media_service):
     media_service.db.rollback.assert_not_awaited()
 
 
-async def test_delete_media_maps_fk_violation_to_in_use(media_service):
+@pytest.mark.parametrize("stage", ["execute", "commit"])
+async def test_delete_media_maps_fk_violation_to_in_use(media_service, stage):
     orig = Exception()
     orig.pgcode = "23503"
-    media_service.db.execute.side_effect = IntegrityError("delete", {}, orig)
+    error = IntegrityError(stage, {}, orig)
+    if stage == "execute":
+        media_service.db.execute.side_effect = error
+    else:
+        record = Media(id=uuid4(), bucket="media-bucket", key="item.webp")
+        result = Mock(spec=Result)
+        result.scalar_one_or_none.return_value = record
+        media_service.db.execute.return_value = result
+        media_service.db.commit.side_effect = error
 
     with pytest.raises(MediaInUseError):
         await media_service.delete_media(uuid4())
 
     media_service.db.rollback.assert_awaited_once()
     media_service.s3.delete_object.assert_not_called()
-    media_service.db.commit.assert_not_awaited()
+    if stage == "execute":
+        media_service.db.commit.assert_not_awaited()
 
 
 async def test_list_media_returns_records_from_repository(media_service):
@@ -348,8 +384,7 @@ def api_auth_service():
     service = AsyncMock(spec=AuthService)
     now = datetime.now(UTC)
     service.verify_session.return_value = CurrentSession(
-        user=UserRead(id=uuid4(), login="Admin", created_at=now),
-        session_expires_at=now + timedelta(hours=1),
+        user=User(id=uuid4(), login="Admin", created_at=now),
     )
     return service
 
@@ -358,13 +393,7 @@ def api_auth_service():
 async def media_client(api_media_service, api_auth_service, monkeypatch):
     from app.main import app
 
-    settings = make_settings()
-    monkeypatch.setattr(app.state, "settings", settings)
-    cors = next(item for item in app.user_middleware if item.cls is CORSMiddleware)
-    trusted_host = next(item for item in app.user_middleware if item.cls is TrustedHostMiddleware)
-    monkeypatch.setitem(cors.kwargs, "allow_origins", settings.allowed_origins)
-    monkeypatch.setitem(trusted_host.kwargs, "allowed_hosts", settings.allowed_hosts)
-    monkeypatch.setattr(app, "middleware_stack", None)
+    monkeypatch.setattr(app.state, "settings", make_settings())
     monkeypatch.setattr(
         app,
         "dependency_overrides",

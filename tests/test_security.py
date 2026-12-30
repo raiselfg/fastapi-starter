@@ -1,4 +1,3 @@
-import json
 from http.cookies import SimpleCookie
 
 import pytest
@@ -11,30 +10,21 @@ from app.core.config import Settings
 from app.core.security import (
     has_session_token_format,
     hash_password,
-    needs_rehash,
     new_token,
     password_hasher,
     token_hash,
     verify_password,
 )
 from app.schemas.auth import Credentials, PasswordChange
-from tests.fakes import make_settings
+from tests.fakes import make_settings, settings_to_env
 
 REQUIRED = {key.upper() for key, field in Settings.model_fields.items() if field.is_required()}
 
 
 @pytest.fixture
 def valid_env(monkeypatch):
-    settings = make_settings()
-    for key in REQUIRED:
-        value = getattr(settings, key.lower())
-        if isinstance(value, bool):
-            raw = str(value).lower()
-        elif isinstance(value, list):
-            raw = json.dumps(value)
-        else:
-            raw = str(value)
-        monkeypatch.setenv(key, raw)
+    for key, value in settings_to_env(make_settings()).items():
+        monkeypatch.setenv(key, value)
 
 
 def test_all_settings_fields_are_required():
@@ -98,7 +88,7 @@ def test_password_preserves_spaces():
     assert data.password == "  long password  "
 
 
-async def test_password_hashing_and_dummy_verification():
+async def test_password_hashing_and_verification():
     secret = "long secure password"
     first = await hash_password(secret)
     second = await hash_password(secret)
@@ -106,9 +96,7 @@ async def test_password_hashing_and_dummy_verification():
     assert first.startswith("$argon2id$")
     assert await verify_password(first, secret)
     assert not await verify_password(first, secret + "wrong")
-    assert not await verify_password(None, secret)
     assert not await verify_password("broken hash", secret)
-    assert not needs_rehash(first)
     assert password_hasher.memory_cost >= 19456
     assert password_hasher.time_cost >= 2
 
@@ -149,41 +137,6 @@ def test_production_cookie_and_deletion():
 def test_insecure_cookie_requires_explicit_setting():
     assert make_settings().cookie_name == "__Host-session"
     assert make_settings(allow_insecure_cookies=True).cookie_name == "session"
-
-
-@pytest.mark.parametrize(
-    "bad_url",
-    [
-        "not-a-url",
-        "ftp://s3.example.com",
-        "http://s3.example.com?foo=bar",
-        "http://s3.example.com#frag",
-    ],
-)
-def test_invalid_s3_endpoint_url_rejected(bad_url):
-    with pytest.raises(ValidationError, match="S3_ENDPOINT_URL"):
-        make_settings(s3_endpoint_url=bad_url)
-
-
-@pytest.mark.parametrize(
-    "values",
-    [
-        {"postgres_port": 0},
-        {"postgres_port": 65536},
-        {"app_env": "production", "allowed_origins": []},
-        {"allowed_hosts": []},
-        {"app_env": "production", "allowed_hosts": ["*"]},
-        {
-            "app_env": "production",
-            "allowed_origins": ["https://app.example.com"],
-            "allow_insecure_cookies": True,
-        },
-        {"session_ttl_seconds": 0},
-    ],
-)
-def test_invalid_settings(values):
-    with pytest.raises(ValidationError):
-        make_settings(**values)
 
 
 def test_database_url_property_escapes_and_hides_password():

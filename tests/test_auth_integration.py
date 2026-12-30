@@ -1,11 +1,11 @@
 """Run against a dedicated PostgreSQL database via AUTH_TEST_DATABASE_URL."""
 
 import asyncio
-import json
 import os
 import subprocess
 import sys
 from datetime import UTC, datetime, timedelta
+from unittest.mock import Mock
 from uuid import UUID, uuid4
 
 import httpx
@@ -15,19 +15,21 @@ from sqlalchemy.exc import IntegrityError
 
 import app.services.auth as auth_module
 from app.core.security import token_hash
+from app.db.redis import create_redis
 from app.db.session import create_database
 from app.models.media import Media
 from app.models.session import Session
 from app.models.user import User
 from app.repository.media import MediaRepository
 from app.services.auth import (
+    SESSION_CACHE_TTL_SECONDS,
     AuthenticationRequiredError,
     AuthService,
     InvalidCredentialsError,
     InvalidCurrentPasswordError,
     LoginAlreadyExistsError,
 )
-from tests.fakes import make_settings
+from tests.fakes import make_settings, settings_to_env
 
 pytestmark = pytest.mark.skipif(
     not os.getenv("AUTH_TEST_DATABASE_URL"),
@@ -44,30 +46,15 @@ def settings():
         postgres_user=url.username or "",
         postgres_password=url.password or "",
         postgres_db=url.database or "",
+        redis_host=os.getenv("AUTH_TEST_REDIS_HOST", "127.0.0.1"),
+        redis_port=int(os.getenv("AUTH_TEST_REDIS_PORT", "6379")),
+        redis_password=os.getenv("AUTH_TEST_REDIS_PASSWORD", "test"),
     )
 
 
 @pytest.fixture(scope="module", autouse=True)
 def migrate_database(settings):
-    env = {
-        **os.environ,
-        "APP_ENV": settings.app_env,
-        "IS_REGISTRATION_DISABLED": str(settings.is_registration_disabled).lower(),
-        "POSTGRES_HOST": settings.postgres_host,
-        "POSTGRES_PORT": str(settings.postgres_port),
-        "POSTGRES_USER": settings.postgres_user,
-        "POSTGRES_PASSWORD": settings.postgres_password,
-        "POSTGRES_DB": settings.postgres_db,
-        "S3_ACCESS_KEY": settings.s3_access_key,
-        "S3_SECRET_KEY": settings.s3_secret_key,
-        "S3_REGION": settings.s3_region,
-        "S3_BUCKET": settings.s3_bucket,
-        "S3_ENDPOINT_URL": settings.s3_endpoint_url,
-        "ALLOWED_ORIGINS": json.dumps(settings.allowed_origins),
-        "ALLOWED_HOSTS": json.dumps(settings.allowed_hosts),
-        "ALLOW_INSECURE_COOKIES": "false",
-        "SESSION_TTL_SECONDS": str(settings.session_ttl_seconds),
-    }
+    env = {**os.environ, **settings_to_env(settings)}
     subprocess.run([sys.executable, "-m", "alembic", "upgrade", "head"], env=env, check=True)
 
 
@@ -81,12 +68,21 @@ async def database(settings):
 
 
 @pytest.fixture
-async def register(database, settings):
+async def redis_client(settings):
+    client = create_redis(settings)
+    try:
+        yield client
+    finally:
+        await client.close()
+
+
+@pytest.fixture
+async def register(database, redis_client, settings):
     ids = []
 
     async def create(login):
         async with database.session_factory() as db:
-            user = await AuthService(db, settings).register(login, "secret12")
+            user = await AuthService(db, redis_client, settings).register(login, "secret12")
             ids.append(user.id)
             return user
 
@@ -104,18 +100,25 @@ async def account(register):
     return await register("test_" + uuid4().hex[:20])
 
 
-async def test_full_http_flow_with_postgresql(settings, database, monkeypatch):
+async def test_full_http_flow_with_postgresql(settings, database, redis_client, monkeypatch):
     from app.main import app
 
-    monkeypatch.setattr("app.lifespan.get_settings", lambda: settings)
+    monkeypatch.setattr(app.state, "settings", settings)
     body = {"login": "Test_" + uuid4().hex[:20], "password": "secret12"}
     user_id = None
+    token = None
     try:
         async with app.router.lifespan_context(app):
+            monkeypatch.setattr(app.state, "s3", Mock())
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=app), base_url="https://api.example.com"
             ) as client:
-                assert (await client.get("/ready")).status_code == 200
+                health_response = await client.get("/health")
+                assert health_response.status_code == 200
+                assert health_response.json() == {
+                    "status": "ok",
+                    "checks": {"database": "ok", "redis": "ok", "s3": "ok"},
+                }
                 response = await client.post("/api/v1/auth/register", json=body)
                 assert response.status_code == 201
                 assert response.json()["login"] == body["login"]
@@ -139,6 +142,8 @@ async def test_full_http_flow_with_postgresql(settings, database, monkeypatch):
                 )
                 assert response.status_code == 401
     finally:
+        if token is not None:
+            await redis_client.delete(f"session:{token_hash(token)}")
         if user_id is not None:
             async with database.session_factory() as db:
                 stmt = delete(User).where(User.id == UUID(user_id))
@@ -146,19 +151,27 @@ async def test_full_http_flow_with_postgresql(settings, database, monkeypatch):
                 await db.commit()
 
 
-async def test_case_sensitive_registration_and_login(database, settings, account, register):
+async def test_case_sensitive_registration_and_login(
+    database, redis_client, settings, account, register
+):
     upper = await register(account.login.upper())
     assert upper.id != account.id
-    async with database.session_factory() as db:
-        service = AuthService(db, settings)
-        for user in (account, upper):
-            _, token = await service.login(user.login, "secret12")
-            assert (await service.verify_session(token)).user.id == user.id
-        with pytest.raises(LoginAlreadyExistsError):
-            await service.register(account.login, "secret12")
-        for login, password in [(account.login, "incorrect"), ("Missing", "secret12")]:
-            with pytest.raises(InvalidCredentialsError):
-                await service.login(login, password)
+    tokens: list[str] = []
+    try:
+        async with database.session_factory() as db:
+            service = AuthService(db, redis_client, settings)
+            for user in (account, upper):
+                _, token = await service.login(user.login, "secret12")
+                tokens.append(token)
+                assert (await service.verify_session(token)).user.id == user.id
+            with pytest.raises(LoginAlreadyExistsError):
+                await service.register(account.login, "secret12")
+            for login, password in [(account.login, "incorrect"), ("Missing", "secret12")]:
+                with pytest.raises(InvalidCredentialsError):
+                    await service.login(login, password)
+    finally:
+        if tokens:
+            await redis_client.delete(*(f"session:{token_hash(token)}" for token in tokens))
 
 
 async def test_concurrent_registration_has_one_winner(account, register, monkeypatch):
@@ -179,10 +192,10 @@ async def test_concurrent_registration_has_one_winner(account, register, monkeyp
 
 @pytest.mark.parametrize("phase", ["selected", "updated", "committed"])
 async def test_logout_cannot_be_undone_by_inflight_session_refresh(
-    database, settings, account, phase
+    database, redis_client, settings, account, phase
 ):
     async with database.session_factory() as db:
-        _, token = await AuthService(db, settings).login(account.login, "secret12")
+        _, token = await AuthService(db, redis_client, settings).login(account.login, "secret12")
         stmt = (
             update(Session)
             .where(Session.token == token_hash(token))
@@ -190,96 +203,153 @@ async def test_logout_cannot_be_undone_by_inflight_session_refresh(
         )
         await db.execute(stmt)
         await db.commit()
-    async with database.session_factory() as fill_db, database.session_factory() as logout_db:
-        fill = AuthService(fill_db, settings)
-        logout = AuthService(logout_db, settings)
-        fill_started, resume_fill, logout_started = (
-            asyncio.Event(), asyncio.Event(), asyncio.Event()
-        )
-        if phase == "selected":
-            target, method = fill.sessions, "get_active_with_user"
-        elif phase == "updated":
-            target, method = fill.sessions, "refresh"
-        else:
-            target, method = fill_db, "commit"
-        original_fill = getattr(target, method)
-        original_delete = logout.sessions.delete_active
-
-        async def delayed_fill(*args, **kwargs):
-            result = await original_fill(*args, **kwargs)
-            fill_started.set()
-            await resume_fill.wait()
-            return result
-
-        async def observed_delete(*args, **kwargs):
-            logout_started.set()
-            return await original_delete(*args, **kwargs)
-
-        setattr(target, method, delayed_fill)
-        logout.sessions.delete_active = observed_delete
-        pending_fill = asyncio.create_task(fill.verify_session(token))
-        pending_logout = None
-        try:
-            await asyncio.wait_for(fill_started.wait(), timeout=5)
-            pending_logout = asyncio.create_task(logout.logout(token))
-            await asyncio.wait_for(logout_started.wait(), timeout=5)
-            if phase == "updated":
-                # Logout waits for the row lock held by the session refresh.
-                done, _ = await asyncio.wait({pending_logout}, timeout=0.2)
-                assert not done
-            else:
-                await asyncio.wait_for(pending_logout, timeout=5)
-            resume_fill.set()
+        await redis_client.delete(f"session:{token_hash(token)}")
+    try:
+        async with database.session_factory() as fill_db, database.session_factory() as logout_db:
+            fill = AuthService(fill_db, redis_client, settings)
+            logout = AuthService(logout_db, redis_client, settings)
+            fill_started, resume_fill, logout_started = (
+                asyncio.Event(), asyncio.Event(), asyncio.Event()
+            )
             if phase == "selected":
-                with pytest.raises(AuthenticationRequiredError):
-                    await asyncio.wait_for(pending_fill, timeout=5)
+                target, method = fill.sessions, "get_active_with_user"
+            elif phase == "updated":
+                target, method = fill.sessions, "refresh"
             else:
-                await asyncio.wait_for(pending_fill, timeout=5)
-            await asyncio.wait_for(pending_logout, timeout=5)
-        finally:
-            resume_fill.set()
-            tasks = [task for task in (pending_fill, pending_logout) if task is not None]
-            for task in tasks:
-                if not task.done():
-                    task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-    async with database.session_factory() as db:
-        stmt = select(Session).where(Session.token == token_hash(token))
-        result = await db.execute(stmt)
-        session = result.scalar_one_or_none()
-        assert session is None
-        with pytest.raises(AuthenticationRequiredError):
-            await AuthService(db, settings).verify_session(token)
+                target, method = fill_db, "commit"
+            original_fill = getattr(target, method)
+            original_delete = logout.sessions.delete_by_token
 
+            async def delayed_fill(*args, **kwargs):
+                result = await original_fill(*args, **kwargs)
+                fill_started.set()
+                await resume_fill.wait()
+                return result
 
-async def test_logout_all_and_change_password_isolate_users(database, settings, account, register):
-    other = await register("other_" + uuid4().hex[:20])
-    async with database.session_factory() as db:
-        service = AuthService(db, settings)
-        _, first_token = await service.login(account.login, "secret12")
-        _, second_token = await service.login(account.login, "secret12")
-        _, other_token = await service.login(other.login, "secret12")
+            async def observed_delete(*args, **kwargs):
+                logout_started.set()
+                return await original_delete(*args, **kwargs)
 
-        await service.logout_all(first_token)
-
-        for token in (first_token, second_token):
+            setattr(target, method, delayed_fill)
+            logout.sessions.delete_by_token = observed_delete
+            pending_fill = asyncio.create_task(fill.verify_session(token))
+            pending_logout = None
+            try:
+                await asyncio.wait_for(fill_started.wait(), timeout=5)
+                pending_logout = asyncio.create_task(logout.logout(token))
+                await asyncio.wait_for(logout_started.wait(), timeout=5)
+                if phase == "updated":
+                    # Logout waits for the row lock held by the session refresh.
+                    done, _ = await asyncio.wait({pending_logout}, timeout=0.2)
+                    assert not done
+                else:
+                    await asyncio.wait_for(pending_logout, timeout=5)
+                resume_fill.set()
+                if phase == "selected":
+                    with pytest.raises(AuthenticationRequiredError):
+                        await asyncio.wait_for(pending_fill, timeout=5)
+                else:
+                    await asyncio.wait_for(pending_fill, timeout=5)
+                await asyncio.wait_for(pending_logout, timeout=5)
+            finally:
+                resume_fill.set()
+                tasks = [task for task in (pending_fill, pending_logout) if task is not None]
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+        async with database.session_factory() as db:
+            stmt = select(Session).where(Session.token == token_hash(token))
+            result = await db.execute(stmt)
+            session = result.scalar_one_or_none()
+            assert session is None
             with pytest.raises(AuthenticationRequiredError):
-                await service.verify_session(token)
-        assert (await service.verify_session(other_token)).user.id == other.id
+                await AuthService(db, redis_client, settings).verify_session(token)
+    finally:
+        await redis_client.delete(f"session:{token_hash(token)}")
 
-        _, active_token = await service.login(account.login, "secret12")
-        with pytest.raises(InvalidCurrentPasswordError):
-            await service.change_password(active_token, "wrong-secret", "new-secret")
-        assert (await service.verify_session(active_token)).user.id == account.id
 
-        await service.change_password(active_token, "secret12", "new-secret")
-        with pytest.raises(AuthenticationRequiredError):
-            await service.verify_session(active_token)
-        with pytest.raises(InvalidCredentialsError):
-            await service.login(account.login, "secret12")
-        _, new_token_value = await service.login(account.login, "new-secret")
-        assert (await service.verify_session(new_token_value)).user.id == account.id
-        assert (await service.verify_session(other_token)).user.id == other.id
+async def test_logout_all_and_change_password_isolate_users(
+    database, redis_client, settings, account, register
+):
+    other = await register("other_" + uuid4().hex[:20])
+    tokens: list[str] = []
+    try:
+        async with database.session_factory() as db:
+            service = AuthService(db, redis_client, settings)
+            _, first_token = await service.login(account.login, "secret12")
+            _, second_token = await service.login(account.login, "secret12")
+            _, other_token = await service.login(other.login, "secret12")
+            tokens.extend([first_token, second_token, other_token])
+
+            await service.logout_all(first_token)
+
+            for token in (first_token, second_token):
+                with pytest.raises(AuthenticationRequiredError):
+                    await service.verify_session(token)
+            assert (await service.verify_session(other_token)).user.id == other.id
+
+            _, active_token = await service.login(account.login, "secret12")
+            tokens.append(active_token)
+            with pytest.raises(InvalidCurrentPasswordError):
+                await service.change_password(active_token, "wrong-secret", "new-secret")
+            assert (await service.verify_session(active_token)).user.id == account.id
+
+            await service.change_password(active_token, "secret12", "new-secret")
+            with pytest.raises(AuthenticationRequiredError):
+                await service.verify_session(active_token)
+            with pytest.raises(InvalidCredentialsError):
+                await service.login(account.login, "secret12")
+            _, new_token_value = await service.login(account.login, "new-secret")
+            tokens.append(new_token_value)
+            assert (await service.verify_session(new_token_value)).user.id == account.id
+            assert (await service.verify_session(other_token)).user.id == other.id
+    finally:
+        if tokens:
+            await redis_client.delete(*(f"session:{token_hash(token)}" for token in tokens))
+
+
+async def test_redis_session_cache_hits_and_revocation(database, redis_client, settings, account):
+    tokens: list[str] = []
+    try:
+        async with database.session_factory() as db:
+            service = AuthService(db, redis_client, settings)
+            _, cached_token = await service.login(account.login, "secret12")
+            tokens.append(cached_token)
+            cached_key = f"session:{token_hash(cached_token)}"
+
+            raw = await redis_client.get(cached_key)
+            assert raw is not None and "password" not in raw
+            ttl = await redis_client._client.ttl(cached_key)
+            assert 0 < ttl <= SESSION_CACHE_TTL_SECONDS
+
+            await redis_client.delete(cached_key)
+            verified = await service.verify_session(cached_token)
+            assert verified.user.id == account.id
+            raw = await redis_client.get(cached_key)
+            assert raw is not None and "password" not in raw
+            ttl = await redis_client._client.ttl(cached_key)
+            assert 0 < ttl <= SESSION_CACHE_TTL_SECONDS
+
+            # Delete row directly in PostgreSQL: cache hit must still succeed with 0 DB lookups.
+            stmt = delete(Session).where(Session.token == token_hash(cached_token))
+            await db.execute(stmt)
+            await db.commit()
+            assert (await service.verify_session(cached_token)).user.id == account.id
+
+            # Real revocation via logout immediately deletes the cache entry.
+            _, revoked_token = await service.login(account.login, "secret12")
+            tokens.append(revoked_token)
+            revoked_key = f"session:{token_hash(revoked_token)}"
+            assert (await service.verify_session(revoked_token)).user.id == account.id
+
+            await service.logout(revoked_token)
+            assert await redis_client.get(revoked_key) is None
+            with pytest.raises(AuthenticationRequiredError):
+                await service.verify_session(revoked_token)
+    finally:
+        if tokens:
+            await redis_client.delete(*(f"session:{token_hash(token)}" for token in tokens))
 
 
 async def test_media_repository_and_check_constraints(database):

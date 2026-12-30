@@ -1,6 +1,6 @@
 ## Контекст проекта
 
-- Стек: Python `>=3.15,<3.16`, FastAPI, SQLAlchemy 2.0 (async) + asyncpg + PostgreSQL, Alembic, boto3 (S3-совместимое хранилище: RustFS, MinIO, R2, AWS S3), Pillow, python-magic.
+- Стек: Python `>=3.15,<3.16`, FastAPI, SQLAlchemy 2.0 (async) + asyncpg + PostgreSQL, Alembic, Redis (`redis.asyncio`), boto3 (S3-совместимое хранилище: RustFS, MinIO, R2, AWS S3), Pillow, python-magic.
 - Назначение шаблона: универсальная база для CRUD-API и админок с серверными cookie-сессиями и загрузкой медиа (изображения и PDF).
 - Сборка приложения: `app/main.py` (`app = FastAPI(...)`, по образцу соседнего `tg-service`), без отдельной фабрики и без кастомного логгера.
 - Конфигурация в `app/core/config.py`: все переменные окружения обязательны (пустые значения отклоняются через `@field_validator("*", mode="before")`); строка подключения строится через единственное свойство `settings.database_url`; `SecretStr` в проекте не используется.
@@ -37,7 +37,7 @@
 - Работа с `Request`, `Response`, cookie и `Depends` остаётся в API-слое.
 - Зависимости в `app/api/dependencies.py` собирают сервисы, `app.state`-клиенты и контекст запроса.
   Они не содержат SQL и не подменяют сценарии сервиса. Общие зависимости объявляются через
-  существующие `Annotated`-алиасы (`SettingsDep`, `AuthServiceDep`, `MediaServiceDep`, `CurrentSessionDep`, `SessionTokenDep`).
+  существующие `Annotated`-алиасы (`SettingsDep`, `DbSessionDep`, `RedisDep`, `AuthServiceDep`, `MediaServiceDep`, `CurrentSessionDep`, `SessionTokenDep`).
 - Приватные и админские эндпоинты защищай через `get_current_session` / `CurrentSessionDep`:
   - **Полностью закрытый роутер** (когда все маршруты ресурса админские или приватные, по образцу
     `app/api/routers/media.py`): вешай `dependencies=[Depends(get_current_session)]` на сам
@@ -83,12 +83,12 @@
   базовая операция, даже если конкретный сценарий пока её не вызывает.
 - `SessionRepository` отвечает за добавление, поиск (включая `get_active_with_user` одним `JOIN`-запросом), продление и удаление сессий.
 - `MediaRepository` отвечает за добавление, поиск и удаление записей медиа (`by_id`, `list_all`, `add`, `delete_by_id`).
-- В проекте нет in-process `SessionCache`: отзыв сессии действует мгновенно при любом числе воркеров.
+- Для кэша сессий поверх PostgreSQL используется Redis (`session:<digest>`, TTL 15 минут): PostgreSQL остаётся источником истины, сериализация выполняется через `CachedSession` (Pydantic), работа с кэшем идёт обычными `get`/`set`/`delete` через `RedisClient` / `create_redis` из `app/db/redis.py`, при `logout`/`logout-all`/`change-password` ключи удаляются через `delete`, при сбое Redis запрос падает обратно на PostgreSQL.
 - `POST /api/v1/auth/logout` идемпотентен (`204` и очистка cookie даже без активной сессии).
 - Логины регистрозависимы (`String(32, collation="C")`), без нормализации к нижнему регистру.
 - В моделях используются имена колонок `User.password` и `Session.token`; у `User` есть `created_at` и `updated_at`.
 - Для атомарного удаления с возвратом удалённой записи используй `delete(Model).where(...).returning(...)`
-  (по образцу `SessionRepository.delete_active` и `MediaRepository.delete_by_id`).
+  (по образцу `SessionRepository.delete_by_token` и `MediaRepository.delete_by_id`).
 - Репозиторий не выполняет `commit()` или `rollback()`, не возвращает HTTP-ответы
   и не определяет сценарии авторизации.
 - Возвращай конкретную модель, `None`, список моделей или явно описанное значение.
@@ -104,12 +104,12 @@
 - `app/db/base.py` содержит минимальный `Base(DeclarativeBase)` без `NAMING_CONVENTION` и миксинов; `app/models` — ORM-модели и явные ограничения БД; каждую новую модель экспортируй в `app/models/__init__.py`, чтобы Alembic видел её в `Base.metadata`, а изменение схемы сопровождай Alembic-миграцией.
 - `app/schemas` — входные и выходные структуры API. Входные схемы ограничивай через `Field(...)` и
   `ConfigDict(extra="forbid")`, выходные — через `ConfigDict(from_attributes=True)`. Не возвращай секретные поля.
-- `app/helpers` — чистые вспомогательные функции без доступа к БД и HTTP (`detect_file_type`, `optimize_image`).
+- `app/helpers` — чистые вспомогательные функции без доступа к БД и HTTP (`detect_mime_type`, `optimize_image`).
 - `app/core/security.py` — существующие функции хэширования паролей и работы с токенами.
   Переиспользуй их, не создавай параллельные реализации.
-- `app/db` и `app/lifespan.py` — создание, выдача и освобождение ресурсов БД и S3-клиента (`app.state.s3`).
-- Инфраструктурная проверка соединения в `/ready` и операции Alembic допустимы
-  вне бизнес-репозиториев. Не создавай отдельные слои ради `SELECT 1`.
+- `app/db` и `app/lifespan.py` — создание, выдача и освобождение ресурсов БД, Redis (`app.state.redis`) и S3-клиента (`app.state.s3`).
+- Инфраструктурные проверки в `/health` (PostgreSQL `SELECT 1`, Redis `ping`, S3 `head_bucket`) и операции Alembic допустимы
+  вне бизнес-репозиториев. Не создавай отдельные слои ради них.
 - Текущая точка входа — `app.main:app`. Не меняй способ запуска и сборки приложения
   ради удобства тестов без отдельного требования.
 

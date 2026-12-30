@@ -1,7 +1,5 @@
-from collections.abc import AsyncIterator
 from typing import NamedTuple
 
-from fastapi import Request
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -17,13 +15,7 @@ class Database(NamedTuple):
     session_factory: async_sessionmaker[AsyncSession]
 
 
-def create_database(
-    settings: Settings,
-    command_timeout: float | None = 30,
-) -> Database:
-    connect_args: dict[str, float] = {"timeout": 5}
-    if command_timeout is not None:
-        connect_args["command_timeout"] = command_timeout
+def create_database(settings: Settings) -> Database:
     engine = create_async_engine(
         settings.database_url,
         pool_pre_ping=True,
@@ -32,11 +24,6 @@ def create_database(
         pool_timeout=10,
         pool_recycle=1800,
         hide_parameters=True,
-        connect_args=connect_args,
+        connect_args={"timeout": 5, "command_timeout": 30},
     )
     return Database(engine, async_sessionmaker(engine, expire_on_commit=False))
-
-
-async def get_db(request: Request) -> AsyncIterator[AsyncSession]:
-    async with request.app.state.session_factory() as session:
-        yield session

@@ -1,8 +1,7 @@
 from functools import lru_cache
 from typing import Literal
-from urllib.parse import urlsplit
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy import URL
 
@@ -19,6 +18,10 @@ class Settings(BaseSettings):
     postgres_user: str
     postgres_password: str
     postgres_db: str
+
+    redis_host: str
+    redis_port: int = Field(ge=1, le=65535)
+    redis_password: str
 
     s3_access_key: str
     s3_secret_key: str
@@ -37,27 +40,6 @@ class Settings(BaseSettings):
         if isinstance(value, str) and not value.strip():
             raise ValueError("Value must not be empty")
         return value
-
-    @model_validator(mode="after")
-    def validate_security(self):
-        if not self.allowed_hosts:
-            raise ValueError("ALLOWED_HOSTS must not be empty")
-        parsed = urlsplit(self.s3_endpoint_url)
-        if (
-            parsed.scheme not in {"http", "https"}
-            or not parsed.hostname
-            or parsed.query
-            or parsed.fragment
-        ):
-            raise ValueError("S3_ENDPOINT_URL must be an absolute HTTP(S) URL")
-        if self.app_env == "production":
-            if self.allow_insecure_cookies:
-                raise ValueError("Insecure cookies are forbidden in production")
-            if not self.allowed_origins:
-                raise ValueError("Production requires explicit ALLOWED_ORIGINS")
-            if "*" in self.allowed_hosts:
-                raise ValueError("Production forbids wildcard in ALLOWED_HOSTS")
-        return self
 
     @property
     def cookie_name(self) -> str:

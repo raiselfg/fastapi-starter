@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.concurrency import run_in_threadpool
 
 from app.core.config import Settings
-from app.helpers.media import detect_file_type, optimize_image
+from app.helpers.media import detect_mime_type, optimize_image
 from app.models.media import Media
 from app.repository.media import MediaRepository
 
@@ -31,6 +31,8 @@ class S3Client(Protocol):
     ) -> None: ...
 
     def delete_object(self, Bucket: str, Key: str) -> object: ...
+
+    def head_bucket(self, Bucket: str) -> object: ...
 
 
 class EmptyMediaError(Exception):
@@ -82,19 +84,9 @@ class MediaService:
         if input_size > MAX_MEDIA_SIZE_BYTES:
             raise MediaTooLargeError("Uploaded file is too large")
 
-        try:
-            mime_type, ext = await run_in_threadpool(detect_file_type, source)
-        except ValueError as exc:
-            raise EmptyMediaError("Uploaded file is empty") from exc
-
+        mime_type = await run_in_threadpool(detect_mime_type, source)
         if mime_type not in ALLOWED_MIMES:
             raise UnsupportedMediaTypeError(f"Unsupported media type: {mime_type}")
-
-        upload_source = source
-        size_bytes = input_size
-        width: int | None = None
-        height: int | None = None
-        should_close = False
 
         if mime_type in IMAGE_MIMES:
             try:
@@ -106,12 +98,18 @@ class MediaService:
             upload_source = optimized.data
             width = optimized.width
             height = optimized.height
+            size_bytes = optimized.size_bytes
             mime_type = "image/webp"
             ext = "webp"
-            should_close = True
-            size_bytes = await run_in_threadpool(_get_stream_size, upload_source)
+        else:
+            upload_source = source
+            width = None
+            height = None
+            size_bytes = input_size
+            ext = "pdf"
 
-        key = f"{uuid4()}.{ext}"
+        media_id = uuid4()
+        key = f"{media_id}.{ext}"
 
         try:
             await run_in_threadpool(
@@ -125,11 +123,11 @@ class MediaService:
                 },
             )
         finally:
-            if should_close:
+            if upload_source is not source:
                 upload_source.close()
 
         media = Media(
-            id=uuid4(),
+            id=media_id,
             bucket=bucket,
             key=key,
             mime_type=mime_type,
@@ -143,7 +141,8 @@ class MediaService:
             self.media.add(media)
             await self.db.commit()
         except Exception:
-            await self.db.rollback()
+            with suppress(Exception):
+                await self.db.rollback()
             with suppress(Exception):
                 await run_in_threadpool(self.s3.delete_object, Bucket=bucket, Key=key)
             raise
@@ -153,18 +152,14 @@ class MediaService:
     async def delete_media(self, media_id: UUID) -> None:
         try:
             media = await self.media.delete_by_id(media_id)
+            if media is None:
+                raise MediaNotFoundError("Media not found")
+            await self.db.commit()
         except IntegrityError as exc:
             await self.db.rollback()
-            cause = getattr(exc.orig, "__cause__", None)
-            pgcode = getattr(exc.orig, "pgcode", None) or getattr(cause, "pgcode", None)
-            if pgcode == PG_FOREIGN_KEY_VIOLATION:
+            if getattr(exc.orig, "pgcode", None) == PG_FOREIGN_KEY_VIOLATION:
                 raise MediaInUseError("Media is in use") from None
             raise
-
-        if media is None:
-            raise MediaNotFoundError("Media not found")
-
-        await self.db.commit()
 
         with suppress(Exception):
             await run_in_threadpool(self.s3.delete_object, Bucket=media.bucket, Key=media.key)
