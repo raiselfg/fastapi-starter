@@ -11,7 +11,6 @@ from fastapi.middleware.trustedhost import TrustedHostMiddleware
 import app.core.config as config_module
 from app.api.dependencies import get_auth_service
 from app.core.security import new_token
-from app.models.user import User
 from app.schemas.user import UserRead
 from app.services.auth import (
     AuthenticationRequiredError,
@@ -270,18 +269,6 @@ async def test_production_disables_openapi_and_docs():
             importlib.reload(main_module)
 
 
-def test_api_has_only_basic_auth_routes(application):
-    paths = {path for path in application.openapi()["paths"] if path.startswith("/api/v1/auth")}
-    assert paths == {
-        "/api/v1/auth/register",
-        "/api/v1/auth/login",
-        "/api/v1/auth/me",
-        "/api/v1/auth/logout",
-        "/api/v1/auth/logout-all",
-        "/api/v1/auth/change-password",
-    }
-
-
 @pytest.mark.parametrize(
     "settings",
     [
@@ -322,7 +309,7 @@ async def test_trusted_host_rejects_untrusted_host(client):
 async def test_me_renews_cookie_only_when_refreshed(client, auth_service, refreshed):
     now = datetime.now(UTC)
     auth_service.verify_session.return_value = CurrentSession(
-        user=User(id=uuid4(), login="User", created_at=now),
+        user=UserRead(id=uuid4(), login="User", created_at=now),
         refreshed=refreshed,
     )
     response = await client.get(

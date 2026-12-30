@@ -54,5 +54,6 @@ def create_redis(settings: Settings) -> RedisClient:
         decode_responses=True,
         socket_connect_timeout=2,
         socket_timeout=2,
+        health_check_interval=30,
     )
     return RedisClient(client)

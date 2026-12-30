@@ -1,7 +1,7 @@
 import io
 from contextlib import suppress
 from datetime import UTC, datetime
-from typing import BinaryIO, Protocol
+from typing import BinaryIO
 from uuid import UUID, uuid4
 
 from PIL import Image, UnidentifiedImageError
@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.concurrency import run_in_threadpool
 
 from app.core.config import Settings
+from app.db.s3 import S3Client
 from app.helpers.media import detect_mime_type, optimize_image
 from app.models.media import Media
 from app.repository.media import MediaRepository
@@ -19,20 +20,6 @@ ALLOWED_MIMES = IMAGE_MIMES | {"application/pdf"}
 MAX_MEDIA_SIZE_BYTES = 10 * 1024 * 1024
 MEDIA_CACHE_CONTROL = "public, max-age=31536000, immutable"
 PG_FOREIGN_KEY_VIOLATION = "23503"
-
-
-class S3Client(Protocol):
-    def upload_fileobj(
-        self,
-        Fileobj: BinaryIO,
-        Bucket: str,
-        Key: str,
-        ExtraArgs: dict[str, str] | None = None,
-    ) -> None: ...
-
-    def delete_object(self, Bucket: str, Key: str) -> object: ...
-
-    def head_bucket(self, Bucket: str) -> object: ...
 
 
 class EmptyMediaError(Exception):
@@ -73,9 +60,6 @@ class MediaService:
         self.s3 = s3
         self.settings = settings
 
-    async def list_media(self) -> list[Media]:
-        return await self.media.list_all()
-
     async def upload_media(self, source: BinaryIO) -> Media:
         bucket = self.settings.s3_bucket
         input_size = await run_in_threadpool(_get_stream_size, source)
@@ -112,12 +96,11 @@ class MediaService:
         key = f"{media_id}.{ext}"
 
         try:
-            await run_in_threadpool(
-                self.s3.upload_fileobj,
+            await self.s3.upload(
                 upload_source,
                 bucket,
                 key,
-                ExtraArgs={
+                extra_args={
                     "ContentType": mime_type,
                     "CacheControl": MEDIA_CACHE_CONTROL,
                 },
@@ -144,7 +127,7 @@ class MediaService:
             with suppress(Exception):
                 await self.db.rollback()
             with suppress(Exception):
-                await run_in_threadpool(self.s3.delete_object, Bucket=bucket, Key=key)
+                await self.s3.delete(bucket, key)
             raise
 
         return media
@@ -162,4 +145,4 @@ class MediaService:
             raise
 
         with suppress(Exception):
-            await run_in_threadpool(self.s3.delete_object, Bucket=media.bucket, Key=media.key)
+            await self.s3.delete(media.bucket, media.key)

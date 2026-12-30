@@ -5,7 +5,7 @@ import os
 import subprocess
 import sys
 from datetime import UTC, datetime, timedelta
-from unittest.mock import Mock
+from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
 import httpx
@@ -16,6 +16,7 @@ from sqlalchemy.exc import IntegrityError
 import app.services.auth as auth_module
 from app.core.security import token_hash
 from app.db.redis import create_redis
+from app.db.s3 import S3Client
 from app.db.session import create_database
 from app.models.media import Media
 from app.models.session import Session
@@ -48,7 +49,7 @@ def settings():
         postgres_db=url.database or "",
         redis_host=os.getenv("AUTH_TEST_REDIS_HOST", "127.0.0.1"),
         redis_port=int(os.getenv("AUTH_TEST_REDIS_PORT", "6379")),
-        redis_password=os.getenv("AUTH_TEST_REDIS_PASSWORD", "test"),
+        redis_password=os.getenv("AUTH_TEST_REDIS_PASSWORD", "auth"),
     )
 
 
@@ -109,7 +110,7 @@ async def test_full_http_flow_with_postgresql(settings, database, redis_client, 
     token = None
     try:
         async with app.router.lifespan_context(app):
-            monkeypatch.setattr(app.state, "s3", Mock())
+            monkeypatch.setattr(app.state, "s3", AsyncMock(spec=S3Client))
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=app), base_url="https://api.example.com"
             ) as client:
@@ -385,9 +386,10 @@ async def test_media_repository_and_check_constraints(database):
             await db.commit()
             created_ids.extend([first_id, second_id])
 
-            items = await repo.list_all()
-            matching = [item.id for item in items if item.id in created_ids]
-            assert matching == [second_id, first_id]
+            loaded_first = await repo.by_id(first_id)
+            loaded_second = await repo.by_id(second_id)
+            assert loaded_first is not None and loaded_first.id == first_id
+            assert loaded_second is not None and loaded_second.id == second_id
 
             deleted = await repo.delete_by_id(first_id)
             assert deleted is not None and deleted.id == first_id

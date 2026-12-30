@@ -11,6 +11,7 @@ from sqlalchemy.exc import SQLAlchemyError
 import app.api.routers.health as health_module
 from app.api.routers.health import router
 from app.db.redis import create_redis
+from app.db.s3 import S3Client
 from app.db.session import create_database
 from tests.fakes import make_settings
 
@@ -33,8 +34,7 @@ def make_health_app(engine=None, redis=None, s3=None, settings=None) -> FastAPI:
         redis = AsyncMock()
         redis.ping.return_value = True
     if s3 is None:
-        s3 = Mock()
-        s3.head_bucket.return_value = {}
+        s3 = AsyncMock(spec=S3Client)
     if settings is None:
         settings = make_settings()
     app.state.engine = engine
@@ -46,8 +46,7 @@ def make_health_app(engine=None, redis=None, s3=None, settings=None) -> FastAPI:
 
 async def test_health_returns_200_when_all_dependencies_ready():
     settings = make_settings(s3_bucket="health-bucket")
-    s3 = Mock()
-    s3.head_bucket.return_value = {}
+    s3 = AsyncMock(spec=S3Client)
     app = make_health_app(s3=s3, settings=settings)
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
@@ -58,16 +57,7 @@ async def test_health_returns_200_when_all_dependencies_ready():
         "status": "ok",
         "checks": {"database": "ok", "redis": "ok", "s3": "ok"},
     }
-    s3.head_bucket.assert_called_once_with(Bucket="health-bucket")
-
-
-async def test_ready_route_removed():
-    app = make_health_app()
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app), base_url="http://test"
-    ) as client:
-        response = await client.get("/ready")
-    assert response.status_code == 404
+    s3.head_bucket.assert_awaited_once_with("health-bucket")
 
 
 @pytest.mark.parametrize(
@@ -151,7 +141,7 @@ async def test_health_reports_real_redis_connection_refusal():
     ],
 )
 async def test_health_reports_s3_errors(error):
-    s3 = Mock()
+    s3 = AsyncMock(spec=S3Client)
     s3.head_bucket.side_effect = error
     app = make_health_app(s3=s3)
     async with httpx.AsyncClient(

@@ -1,7 +1,6 @@
 services:
   postgres:
     image: postgres:19
-    container_name: starter-postgres
     environment:
       - POSTGRES_USER
       - POSTGRES_PASSWORD
@@ -15,10 +14,10 @@ services:
       interval: 5s
       timeout: 5s
       retries: 10
+    restart: unless-stopped
 
   redis:
     image: redis:8
-    container_name: starter-redis
     environment:
       - REDIS_PASSWORD
     command: ["sh", "-c", "exec redis-server --requirepass \"$$REDIS_PASSWORD\""]
@@ -33,7 +32,6 @@ services:
 
   rustfs:
     image: rustfs/rustfs:1.0.6
-    container_name: starter-s3
     volumes:
       - rustfs-data:/data
     environment:

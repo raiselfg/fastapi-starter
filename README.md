@@ -1,6 +1,35 @@
-# Деплой в Dokploy
+# FastAPI Starter
 
-## Сборка и контейнер
+## Локальный запуск и тесты
+
+1. Создайте `.env` из примера:
+   ```bash
+   cp .env.example .env
+   ```
+2. Поднимите PostgreSQL, Redis и RustFS:
+   ```bash
+   docker compose up -d
+   ```
+   Затем откройте консоль RustFS на `http://127.0.0.1:9001`, войдите с `S3_ACCESS_KEY` / `S3_SECRET_KEY` и создайте бакет `S3_BUCKET` (подробнее — ниже).
+3. Установите зависимости, примените миграции и запустите сервер:
+   ```bash
+   uv sync
+   uv run alembic upgrade head
+   uv run uvicorn app.main:app --reload
+   ```
+4. Проверки и тесты:
+   ```bash
+   uv run ruff check .
+   uv run pytest -q
+   ```
+   Интеграционные тесты запускаются только против отдельной тестовой БД через `AUTH_TEST_DATABASE_URL` (опционально `AUTH_TEST_REDIS_HOST`, `AUTH_TEST_REDIS_PORT`, `AUTH_TEST_REDIS_PASSWORD`, по умолчанию пароль `auth`):
+   ```bash
+   AUTH_TEST_DATABASE_URL=postgresql+asyncpg://auth:auth@127.0.0.1:5432/auth_test uv run pytest -q
+   ```
+
+## Деплой в Dokploy
+
+### Сборка и контейнер
 
 - **Build Type:** `Dockerfile`
 - **Container Port:** `8000`
@@ -8,19 +37,19 @@
 - **Healthcheck:** встроен в `Dockerfile` (`GET /health`, каждые `15s`, timeout `5s`, start period `15s`; проверяет PostgreSQL, Redis и доступность бакета S3 — ключи `database`, `redis`, `s3` в `checks`)
 - **Миграции:** запускаются автоматически при старте контейнера (`alembic upgrade head`) с транзакционной блокировкой `pg_advisory_xact_lock`
 
-## Переменные окружения
+### Переменные окружения
 
-### Build-time (Build Args)
+#### Build-time (Build Args)
 
 Не требуются.
 
-### Runtime (Environment)
+#### Runtime (Environment)
 
 Все переменные обязательны — при отсутствии или пустом значении любой из них приложение не запустится.
 
 | Переменная | Обязательна | Пример для production | Примечание |
 | --- | --- | --- | --- |
-| `APP_ENV` | да | `production` | Отключает `/docs`, `/redoc`, `/openapi.json` и включает строгую валидацию |
+| `APP_ENV` | да | `production` | В `production` отключает `/docs`, `/redoc`, `/openapi.json` |
 | `IS_REGISTRATION_DISABLED` | да | `true` | Для создания первого пользователя временно ставьте `false`, затем переключите на `true` |
 | `POSTGRES_HOST` | да | `postgres` | Имя сервиса PostgreSQL во внутренней сети Docker |
 | `POSTGRES_PORT` | да | `5432` | Порт PostgreSQL (`1..65535`) |
@@ -35,22 +64,22 @@
 | `S3_REGION` | да | `eu-central-1` | Регион бакета |
 | `S3_BUCKET` | да | `public` | Имя бакета |
 | `S3_ENDPOINT_URL` | да | `http://rustfs:9000` | Внутренний URL S3-хранилища для `boto3` |
-| `ALLOWED_ORIGINS` | да | `["https://admin.example.com"]` | JSON-массив доверенных origin (не должен быть пустым в `production`) |
-| `ALLOWED_HOSTS` | да | `["api.example.com","api","127.0.0.1"]` | JSON-массив разрешённых `Host`: внешний домен API, внутреннее имя Docker-сервиса и `127.0.0.1` для `HEALTHCHECK`; `*` в `production` запрещён |
+| `ALLOWED_ORIGINS` | да | `["https://admin.example.com"]` | JSON-массив доверенных origin (в `production` указывайте реальные домены фронтенда и админки) |
+| `ALLOWED_HOSTS` | да | `["api.example.com","api","127.0.0.1"]` | JSON-массив разрешённых `Host`: внешний домен API, внутреннее имя Docker-сервиса и `127.0.0.1` для `HEALTHCHECK` (в `production` не рекомендуется использовать `*`) |
 | `SESSION_TTL_SECONDS` | да | `2592000` | Время жизни сессии в секундах (30 дней) |
-| `ALLOW_INSECURE_COOKIES` | да | `false` | В `production` обязательно `false` (включает `__Host-session` и `Secure`) |
+| `ALLOW_INSECURE_COOKIES` | да | `false` | В `production` ставьте `false` (включает `__Host-session` и `Secure`) |
 
-## Локальное хранилище S3 (RustFS)
+### Локальное хранилище S3 (RustFS)
 
 После `docker compose up -d` откройте консоль RustFS на `http://127.0.0.1:9001`, войдите с `S3_ACCESS_KEY` / `S3_SECRET_KEY` и создайте бакет с именем из `S3_BUCKET` — без него `GET /health` будет возвращать `503` (`s3: error`), а `POST /api/v1/media` завершится ошибкой.
 
-## Домены и cookies
+### Домены и cookies
 
 - API и админка должны работать по **HTTPS** на **одном корневом домене** (например, `api.example.com` и `admin.example.com`): используются cookie `__Host-session` с `SameSite=Lax`.
 - Публичный бакет S3/RustFS (`media.example.com`) выносите на отдельный поддомен, чтобы загруженные файлы не делили origin и cookies с админкой.
 - Для SSR-фронта внутри Dokploy задавайте внутренний адрес `http://<service-name>:8000/api/v1` и не забудьте добавить `<service-name>` в `ALLOWED_HOSTS`.
 
-## Настройка Traefik в Dokploy
+### Настройка Traefik в Dokploy
 
 Ограничения размера тела запроса, rate limiting и HSTS удобно выносить на уровень Traefik (динамическая конфигурация Dokploy или labels сервиса). В самом FastAPI уже включён `GZipMiddleware` (`minimum_size=500`), поэтому добавлять `compress` middleware в Traefik для роутера API не нужно.
 
@@ -125,8 +154,8 @@ http:
       priority: 10
 ```
 
-## Первичная регистрация администратора
+### Первичная регистрация администратора
 
 1. При первом запуске задайте `IS_REGISTRATION_DISABLED=false`.
-2. Создайте учётную запись через Swagger (`/docs`) или `POST https://api.example.com/api/v1/auth/register` (пароль от 8 до 128 символов, логин регистрозависимый).
+2. Создайте учётную запись запросом `POST https://api.example.com/api/v1/auth/register` (пароль от 8 до 128 символов, логин регистрозависимый). В `development` для этого также доступен Swagger (`/docs`), а в `production` он отключён.
 3. Переключите `IS_REGISTRATION_DISABLED=true` и перезапустите сервис (Redeploy).

@@ -5,11 +5,11 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
-from starlette.concurrency import run_in_threadpool
 
 router = APIRouter(tags=["health"])
 
 HEALTH_TIMEOUT_SECONDS = 2
+
 
 async def _check_database(request: Request) -> bool:
     engine = getattr(request.app.state, "engine", None)
@@ -43,7 +43,7 @@ async def _check_s3(request: Request) -> bool:
         return False
     try:
         async with asyncio.timeout(HEALTH_TIMEOUT_SECONDS):
-            await run_in_threadpool(s3.head_bucket, Bucket=settings.s3_bucket)
+            await s3.head_bucket(settings.s3_bucket)
         return True
     except (BotoCoreError, ClientError, OSError, TimeoutError):
         return False

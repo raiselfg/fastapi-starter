@@ -5,11 +5,9 @@ from sqlalchemy import (
     BigInteger,
     CheckConstraint,
     DateTime,
-    Index,
     Integer,
     String,
     UniqueConstraint,
-    desc,
     func,
 )
 from sqlalchemy.orm import Mapped, mapped_column
@@ -27,7 +25,6 @@ class Media(Base):
             "OR (width IS NOT NULL AND height IS NOT NULL AND width > 0 AND height > 0)",
             name="ck_media_dimensions_positive",
         ),
-        Index("ix_media_created_at", desc("created_at"), desc("id")),
     )
 
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)

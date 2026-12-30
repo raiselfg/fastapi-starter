@@ -72,16 +72,9 @@ def upgrade():
         sa.PrimaryKeyConstraint("id"),
         sa.UniqueConstraint("bucket", "key", name="uq_media_bucket_key"),
     )
-    op.create_index(
-        "ix_media_created_at",
-        "media",
-        [sa.desc("created_at"), sa.desc("id")],
-        unique=False,
-    )
 
 
 def downgrade():
-    op.drop_index("ix_media_created_at", table_name="media")
     op.drop_table("media")
     op.drop_index("ix_sessions_user_id", table_name="sessions")
     op.drop_table("sessions")

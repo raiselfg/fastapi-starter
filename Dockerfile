@@ -21,8 +21,7 @@ COPY alembic.ini ./
 COPY alembic ./alembic
 COPY app ./app
 
-RUN useradd --create-home --shell /bin/sh appuser \
-    && chown -R appuser:appuser /app
+RUN useradd --create-home --shell /bin/sh appuser
 
 USER appuser
 

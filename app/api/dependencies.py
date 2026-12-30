@@ -7,8 +7,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.cookies import set_session_cookie
 from app.core.config import Settings
 from app.db.redis import RedisClient
+from app.db.s3 import S3Client
 from app.services.auth import AuthenticationRequiredError, AuthService, CurrentSession
-from app.services.media import MediaService, S3Client
+from app.services.media import MediaService
 
 
 def get_app_settings(request: Request) -> Settings:

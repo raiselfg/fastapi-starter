@@ -1,6 +1,6 @@
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from uuid import UUID, uuid4
+from uuid import uuid4
 
 from pydantic import BaseModel, ValidationError
 from sqlalchemy.exc import IntegrityError
@@ -19,6 +19,7 @@ from app.models.session import Session
 from app.models.user import User
 from app.repository.session import SessionRepository
 from app.repository.user import UserRepository
+from app.schemas.user import UserRead
 
 SESSION_CACHE_TTL_SECONDS = 15 * 60
 
@@ -45,14 +46,12 @@ class RegistrationDisabledError(Exception):
 
 @dataclass(frozen=True)
 class CurrentSession:
-    user: User
+    user: UserRead
     refreshed: bool = False
 
 
 class CachedSession(BaseModel):
-    id: UUID
-    login: str
-    created_at: datetime
+    user: UserRead
     expires_at: datetime
 
 
@@ -60,6 +59,10 @@ def _token_digest(token: str | None) -> str | None:
     if token is None or not has_session_token_format(token):
         return None
     return token_hash(token)
+
+
+def _session_cache_key(digest: str) -> str:
+    return f"session:{digest}"
 
 
 class AuthService:
@@ -115,7 +118,12 @@ class AuthService:
 
         self.sessions.add(session)
         await self.db.commit()
-        await self._cache_session(session.token, user, session.expires_at, now)
+        await self._cache_session(
+            session.token,
+            UserRead.model_validate(user),
+            session.expires_at,
+            now,
+        )
 
         return user, token
 
@@ -136,18 +144,13 @@ class AuthService:
     async def _cache_session(
         self,
         digest: str,
-        user: User,
+        user: UserRead,
         expires_at: datetime,
         now: datetime,
     ) -> None:
         ttl = min(SESSION_CACHE_TTL_SECONDS, int((expires_at - now).total_seconds()))
-        payload = CachedSession(
-            id=user.id,
-            login=user.login,
-            created_at=user.created_at,
-            expires_at=expires_at,
-        ).model_dump_json()
-        await self.redis.set(f"session:{digest}", payload, ttl=ttl)
+        payload = CachedSession(user=user, expires_at=expires_at).model_dump_json()
+        await self.redis.set(_session_cache_key(digest), payload, ttl=ttl)
 
     async def verify_session(self, token: str | None) -> CurrentSession:
         digest = _token_digest(token)
@@ -156,15 +159,14 @@ class AuthService:
 
         now = datetime.now(UTC)
 
-        raw = await self.redis.get(f"session:{digest}")
+        raw = await self.redis.get(_session_cache_key(digest))
         if raw is not None:
             try:
                 cached = CachedSession.model_validate_json(raw)
             except ValidationError:
                 cached = None
             if cached is not None and not self._needs_refresh(cached.expires_at, now):
-                user = User(id=cached.id, login=cached.login, created_at=cached.created_at)
-                return CurrentSession(user, refreshed=False)
+                return CurrentSession(cached.user, refreshed=False)
 
         pair = await self.sessions.get_active_with_user(digest, now)
         if pair is None:
@@ -178,10 +180,11 @@ class AuthService:
             if refreshed is None:
                 raise AuthenticationRequiredError("Authentication required")
             await self.db.commit()
-            return CurrentSession(user, refreshed=True)
+            return CurrentSession(UserRead.model_validate(user), refreshed=True)
 
-        await self._cache_session(digest, user, session.expires_at, now)
-        return CurrentSession(user, refreshed=False)
+        session_user = UserRead.model_validate(user)
+        await self._cache_session(digest, session_user, session.expires_at, now)
+        return CurrentSession(session_user, refreshed=False)
 
     async def logout(self, token: str | None) -> None:
         digest = _token_digest(token)
@@ -191,13 +194,13 @@ class AuthService:
         session_id = await self.sessions.delete_by_token(digest)
         if session_id is not None:
             await self.db.commit()
-            await self.redis.delete(f"session:{digest}")
+        await self.redis.delete(_session_cache_key(digest))
 
     async def logout_all(self, token: str | None) -> None:
         session, _ = await self._require_active_user(token, datetime.now(UTC))
         revoked_digests = await self.sessions.delete_by_user_id(session.user_id)
         await self.db.commit()
-        await self.redis.delete(*(f"session:{digest}" for digest in revoked_digests))
+        await self.redis.delete(*(_session_cache_key(digest) for digest in revoked_digests))
 
     async def change_password(
         self,
@@ -213,4 +216,4 @@ class AuthService:
         user.password = await hash_password(new_password)
         revoked_digests = await self.sessions.delete_by_user_id(user.id)
         await self.db.commit()
-        await self.redis.delete(*(f"session:{digest}" for digest in revoked_digests))
+        await self.redis.delete(*(_session_cache_key(digest) for digest in revoked_digests))

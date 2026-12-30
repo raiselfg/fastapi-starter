@@ -14,6 +14,7 @@ from app.core.security import new_token, token_hash
 from app.db.redis import RedisClient
 from app.models.session import Session
 from app.models.user import User
+from app.schemas.user import UserRead
 from app.services.auth import (
     SESSION_CACHE_TTL_SECONDS,
     AuthenticationRequiredError,
@@ -217,9 +218,10 @@ async def test_verification_returns_session_with_its_user(auth, db_result):
     token = new_token()
     current_session = await auth.verify_session(token)
 
-    assert current_session.user is user
+    assert current_session.user == UserRead.model_validate(user)
     assert current_session.user.id == user.id
     assert current_session.user.login == "User"
+    assert not hasattr(current_session.user, "password")
     assert current_session.refreshed is True
     auth.db.get.assert_not_awaited()
     assert auth.db.execute.await_count == 2
@@ -236,7 +238,7 @@ async def test_fresh_session_skips_refresh_and_commit(auth, db_result):
     token = new_token()
     current_session = await auth.verify_session(token)
 
-    assert current_session.user is user
+    assert current_session.user == UserRead.model_validate(user)
     assert current_session.user.id == user.id
     assert current_session.refreshed is False
     auth.db.get.assert_not_awaited()
@@ -254,18 +256,17 @@ async def test_verify_session_returns_cached_session_without_db_query(auth):
     user_id = uuid4()
     expires_at = now + timedelta(days=20)
     auth.redis.get.return_value = CachedSession(
-        id=user_id,
-        login="CachedUser",
-        created_at=now,
+        user=UserRead(id=user_id, login="CachedUser", created_at=now),
         expires_at=expires_at,
     ).model_dump_json()
 
     current_session = await auth.verify_session(new_token())
 
+    assert isinstance(current_session.user, UserRead)
     assert current_session.user.id == user_id
     assert current_session.user.login == "CachedUser"
     assert current_session.user.created_at == now
-    assert current_session.user.password is None
+    assert not hasattr(current_session.user, "password")
     assert current_session.refreshed is False
     auth.db.execute.assert_not_awaited()
     auth.db.commit.assert_not_awaited()
@@ -284,7 +285,7 @@ async def test_verify_session_falls_back_to_db_when_redis_fails(auth, db_result)
 
     current_session = await service.verify_session(new_token())
 
-    assert current_session.user is user
+    assert current_session.user == UserRead.model_validate(user)
     broken_raw.get.assert_awaited_once()
     broken_raw.set.assert_awaited_once()
     auth.db.execute.assert_awaited_once()
@@ -299,7 +300,7 @@ async def test_verify_session_ignores_corrupted_cache_payload_and_uses_db(auth, 
 
     current_session = await auth.verify_session(new_token())
 
-    assert current_session.user is user
+    assert current_session.user == UserRead.model_validate(user)
     auth.db.execute.assert_awaited_once()
     auth.redis.set.assert_awaited_once()
 
@@ -325,11 +326,12 @@ async def test_logout_does_not_refresh_session(auth, db_result):
 
 
 async def test_missing_session_logout_is_idempotent(auth, db_result):
+    token = new_token()
     db_result.scalar_one_or_none.return_value = None
-    await auth.logout(new_token())
+    await auth.logout(token)
     auth.db.execute.assert_awaited_once()
     auth.db.commit.assert_not_awaited()
-    auth.redis.delete.assert_not_awaited()
+    auth.redis.delete.assert_awaited_once_with(f"session:{token_hash(token)}")
 
 
 async def test_logout_all_deletes_user_sessions_without_user_lookup(auth, db_result):

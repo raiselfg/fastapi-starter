@@ -37,7 +37,7 @@
 - Работа с `Request`, `Response`, cookie и `Depends` остаётся в API-слое.
 - Зависимости в `app/api/dependencies.py` собирают сервисы, `app.state`-клиенты и контекст запроса.
   Они не содержат SQL и не подменяют сценарии сервиса. Общие зависимости объявляются через
-  существующие `Annotated`-алиасы (`SettingsDep`, `DbSessionDep`, `RedisDep`, `AuthServiceDep`, `MediaServiceDep`, `CurrentSessionDep`, `SessionTokenDep`).
+  существующие `Annotated`-алиасы (`SettingsDep`, `DbSessionDep`, `RedisDep`, `S3Dep`, `AuthServiceDep`, `MediaServiceDep`, `CurrentSessionDep`, `SessionTokenDep`).
 - Приватные и админские эндпоинты защищай через `get_current_session` / `CurrentSessionDep`:
   - **Полностью закрытый роутер** (когда все маршруты ресурса админские или приватные, по образцу
     `app/api/routers/media.py`): вешай `dependencies=[Depends(get_current_session)]` на сам
@@ -49,6 +49,8 @@
     как в `/auth/me`) на каждый защищённый обработчик.
   - Проверку авторизации выполняй только через `get_current_session` / `CurrentSessionDep`
     (единый `401`-контракт и продление cookie); не читай cookie и не проверяй токен вручную в роутах или сервисах.
+    Исключение — маршруты изменения/отзыва сессии (`logout`, `logout-all`, `change-password`), которые
+    намеренно используют `SessionTokenDep` и проверяют PostgreSQL напрямую без продления cookie.
   - Для каждого нового защищённого маршрута добавляй тесты на `401` без валидной сессии
     (проверяя, что сервис при этом не вызывается).
 - Сохраняй централизованные функции установки и удаления cookie в `app/api/cookies.py` (принимают `settings`). В проекте нет CSRF-middleware и кастомных middleware (`SecurityHeadersMiddleware`, `RequestIdMiddleware`, `MaxBodySizeMiddleware`) — используются только стандартные `GZipMiddleware`, `CORSMiddleware` и `TrustedHostMiddleware`.
@@ -68,7 +70,7 @@
 - Блокирующие I/O и CPU-операции (`boto3`, `Pillow`, `python-magic`, Argon2) вызывай из `async`-методов
   через `starlette.concurrency.run_in_threadpool`.
 - При работе с внешним хранилищем (S3) сохраняй согласованность с БД: при ошибке `commit()` во время загрузки удаляй объект из S3 (подавляя ошибку cleanup через `suppress(Exception)`, не маскируя исходное исключение БД); при удалении сначала коммить удаление из БД, затем выполняй best-effort удаление из S3, а нарушение FK (`23503`) переводи в `MediaInUseError` (`409`).
-- Для S3-клиента используй `S3Client` `Protocol` из `app/services/media.py` вместо `Any`.
+- Для S3-клиента используй `async`-обёртку `S3Client` и `create_s3` из `app/db/s3.py` (вызовы `boto3` спрятаны за `run_in_threadpool`).
 - Все репозитории одного сервиса используют ту же `AsyncSession`, которой сервис
   управляет при завершении транзакции. Следуй сборке в существующих `AuthService` и `MediaService`.
 - В сервисах нет HTTP-объектов, cookie и зависимостей FastAPI.
@@ -82,8 +84,8 @@
 - `UserRepository` используется для работы с пользователями; `by_id` — допустимая
   базовая операция, даже если конкретный сценарий пока её не вызывает.
 - `SessionRepository` отвечает за добавление, поиск (включая `get_active_with_user` одним `JOIN`-запросом), продление и удаление сессий.
-- `MediaRepository` отвечает за добавление, поиск и удаление записей медиа (`by_id`, `list_all`, `add`, `delete_by_id`).
-- Для кэша сессий поверх PostgreSQL используется Redis (`session:<digest>`, TTL 15 минут): PostgreSQL остаётся источником истины, сериализация выполняется через `CachedSession` (Pydantic), работа с кэшем идёт обычными `get`/`set`/`delete` через `RedisClient` / `create_redis` из `app/db/redis.py`, при `logout`/`logout-all`/`change-password` ключи удаляются через `delete`, при сбое Redis запрос падает обратно на PostgreSQL.
+- `MediaRepository` отвечает за добавление, поиск и удаление записей медиа (`by_id`, `add`, `delete_by_id`).
+- Для кэша сессий поверх PostgreSQL используется Redis (`session:<digest>`, TTL 15 минут): PostgreSQL остаётся источником истины, сериализация выполняется через `CachedSession` (Pydantic), работа с кэшем идёт обычными `get`/`set`/`delete` через `RedisClient` / `create_redis` из `app/db/redis.py`, при `logout`/`logout-all`/`change-password` ключи удаляются через `delete`, при сбое Redis запрос падает обратно на PostgreSQL. `RedisClient` намеренно fail-open (при ошибках возвращает `None`/`False`/`0`): это подходит для best-effort кэша, но для строгих сценариев (локи, OTP, rate-limit) ошибки Redis нужно обрабатывать явно.
 - `POST /api/v1/auth/logout` идемпотентен (`204` и очистка cookie даже без активной сессии).
 - Логины регистрозависимы (`String(32, collation="C")`), без нормализации к нижнему регистру.
 - В моделях используются имена колонок `User.password` и `Session.token`; у `User` есть `created_at` и `updated_at`.
@@ -107,7 +109,7 @@
 - `app/helpers` — чистые вспомогательные функции без доступа к БД и HTTP (`detect_mime_type`, `optimize_image`).
 - `app/core/security.py` — существующие функции хэширования паролей и работы с токенами.
   Переиспользуй их, не создавай параллельные реализации.
-- `app/db` и `app/lifespan.py` — создание, выдача и освобождение ресурсов БД, Redis (`app.state.redis`) и S3-клиента (`app.state.s3`).
+- `app/db` (`session.py`, `redis.py`, `s3.py`) и `app/lifespan.py` — создание, выдача и освобождение ресурсов БД, Redis (`app.state.redis`) и S3-клиента (`app.state.s3`).
 - Инфраструктурные проверки в `/health` (PostgreSQL `SELECT 1`, Redis `ping`, S3 `head_bucket`) и операции Alembic допустимы
   вне бизнес-репозиториев. Не создавай отдельные слои ради них.
 - Текущая точка входа — `app.main:app`. Не меняй способ запуска и сборки приложения
